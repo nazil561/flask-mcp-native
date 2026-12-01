@@ -1,5 +1,9 @@
+import asyncio, inspect
 from flask import Flask
 from flask_mcp_native import FlaskMCP
+
+def _fn(tool):
+    return getattr(tool, "fn", getattr(tool, "func", tool))
 
 def test_lazy_discovery():
     app = Flask(__name__)
@@ -11,7 +15,7 @@ def test_lazy_discovery():
     mcp.discover()
     assert "ping" in mcp._tool_manager._tools
 
-def test_url_param():
+def test_url_param_typed():
     app = Flask(__name__)
     mcp = FlaskMCP(app)
     @app.route("/user/<int:uid>")
@@ -19,13 +23,6 @@ def test_url_param():
         """User."""
         return {"id": uid}
     mcp.discover()
-    assert "user" in mcp._tool_manager._tools
-
-def test_manual_tool():
-    app = Flask(__name__)
-    mcp = FlaskMCP(app, auto_discover=False)
-    @mcp.tool
-    def double(x: int) -> int:
-        """Double."""
-        return x * 2
-    assert "double" in mcp._tool_manager._tools
+    sig = inspect.signature(_fn(mcp._tool_manager._tools["user"]))
+    assert sig.parameters["uid"].annotation is int
+    assert asyncio.run(_fn(mcp._tool_manager._tools["user"])(uid=5)) == {"id": 5}

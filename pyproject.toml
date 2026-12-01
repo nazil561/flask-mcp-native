@@ -4,11 +4,29 @@ version = "0.1.0"
 description = "Expose Flask routes as MCP tools with one line."
 readme = "README.md"
 requires-python = ">=3.10"
-license = {text = "MIT"}
-dependencies = ["flask>=3.0", "mcp>=1.0"]
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+authors = [{name = "nazil561"}]
+keywords = ["flask", "mcp", "model-context-protocol", "ai", "agents", "fastmcp"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Framework :: Flask",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+]
+dependencies = ["flask>=3.0", "mcp>=1.0,<2.0"]
 
 [project.optional-dependencies]
 dev = ["pytest>=8.0"]
+
+[project.urls]
+Homepage = "https://github.com/nazil561/flask-mcp-native"
+Repository = "https://github.com/nazil561/flask-mcp-native"
+Issues = "https://github.com/nazil561/flask-mcp-native/issues"
 
 [build-system]
 requires = ["hatchling"]
