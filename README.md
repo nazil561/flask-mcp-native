@@ -1,4 +1,4 @@
-# flask-mcp-native
+﻿# flask-mcp-native
 
 > Expose a Flask application as an MCP server with one line of code.
 
@@ -7,7 +7,7 @@
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![tests](https://github.com/nazil561/flask-mcp-native/actions/workflows/test.yml/badge.svg)](https://github.com/nazil561/flask-mcp-native/actions/workflows/test.yml)
 
-**Status:** `v0.1.0` — early release. Core is tested. See [Limitations](#limitations-v010) before production use.
+**Status:** `v0.1.1` — early release. Core is tested. See [Limitations](#limitations-v011) before production use.
 
 ---
 
@@ -20,8 +20,8 @@ The [Model Context Protocol](https://modelcontextprotocol.io) (MCP) lets AI agen
 | Route auto-discovery | ✅ | ✅ |
 | Typed tool arguments | ✅ | ✅ (from URL converters) |
 | stdio transport | ✅ | ✅ |
-| HTTP/SSE transport | ✅ | 🔜 roadmap |
-| Auth | ✅ | 🔜 roadmap |
+| HTTP/SSE transport | ✅ | roadmap |
+| Auth | ✅ | bring your own (Flask hooks run) |
 | Framework | FastAPI (ASGI) | Flask (WSGI) |
 
 The alternative was: migrate to FastAPI, or hand-write an MCP server duplicating every route. This is the third option — keep Flask, get MCP.
@@ -32,3 +32,103 @@ The alternative was: migrate to FastAPI, or hand-write an MCP server duplicating
 
 ```bash
 pip install flask-mcp-native
+```
+
+---
+
+## Quick start
+
+```python
+from flask import Flask
+from flask_mcp_native import FlaskMCP
+
+app = Flask(__name__)
+mcp = FlaskMCP(app, name="my-api")
+
+@app.route("/hello/<name>")
+def hello(name: str):
+    """Say hello to someone."""
+    return {"message": f"Hello, {name}!"}
+
+@app.route("/add/<int:a>/<int:b>")
+def add(a: int, b: int):
+    """Add two numbers."""
+    return {"result": a + b}
+
+if __name__ == "__main__":
+    mcp.run()  # stdio transport
+```
+
+Run it:
+
+```bash
+python app.py
+```
+
+Each route becomes an MCP tool. URL converters (`int`, `float`, `path`, `string`, `uuid`) are mapped to typed tool arguments.
+
+### Manual tool registration
+
+```python
+@mcp.tool
+def multiply(x: int, y: int) -> int:
+    """Multiply two numbers."""
+    return x * y
+```
+
+### POST / query params
+
+- `POST`/`PUT`/`PATCH` routes accept a `body` argument (JSON).
+- All routes accept an optional `query` dict for query-string parameters.
+
+```python
+@app.route("/items", methods=["POST"])
+def create_item():
+    data = request.get_json(silent=True) or {}
+    return {"created": data}, 201
+```
+
+### Controlling exposure (important)
+
+By default, for safety in real apps you should use an allowlist:
+
+```python
+mcp = FlaskMCP(app, include=["hello", "add"])   # only these endpoints
+# or
+mcp = FlaskMCP(app, exclude=["admin_delete"])    # deny specific endpoints
+# or read-only (GET only)
+mcp = FlaskMCP(app, read_only=True)
+```
+
+`include` entries may be endpoint names or route rules (e.g. `"/hello/<name>"`).
+
+---
+
+## How it works
+
+- Discovers Flask routes from `app.url_map` and registers them as MCP tools (FastMCP).
+- Invokes routes through Flask's `test_client()` so the normal Flask stack runs: `before_request`, auth, error handlers, status codes, and JSON parsing.
+- Tool names are sanitized (`[a-zA-Z0-9_-]`); multi-method routes get per-method tools.
+
+---
+
+## Limitations (v0.1.1)
+
+- **stdio transport only.** HTTP/SSE transport is not implemented yet.
+- **No built-in MCP auth layer.** Rely on your Flask `before_request` / auth decorators (they are enforced) and/or run behind a trusted host.
+- **Schema is basic.** Argument types come from URL converters; request/response bodies are not fully JSON-schema-described.
+- **Sync WSGI execution.** Route calls run in a worker thread via the Flask test client.
+- **Exposure is opt-in recommended.** Use `include=`/`read_only=True` for real apps; do not expose destructive routes to agents without confirmation.
+
+---
+
+## Development
+
+```bash
+pip install -e ".[dev]"
+pytest -q
+```
+
+## License
+
+Apache-2.0. See [LICENSE](LICENSE).

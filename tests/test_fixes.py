@@ -1,0 +1,232 @@
+﻿import asyncio
+import inspect
+
+import pytest
+from flask import Flask, abort, jsonify, request
+
+from flask_mcp_native import FlaskMCP
+
+
+def _fn(tool):
+    return getattr(tool, "fn", getattr(tool, "func", None))
+
+
+def _tools(mcp):
+    # FastMCP 1.x stores tools on _tool_manager._tools (dict name->Tool)
+    mgr = mcp._tool_manager
+    if hasattr(mgr, "_tools"):
+        return mgr._tools
+    # fallback
+    return {t.name: t for t in mgr.list_tools()}
+
+
+def _call(tool, **kwargs):
+    fn = _fn(tool)
+    return asyncio.run(fn(**kwargs))
+
+
+def test_get_route_basic():
+    app = Flask(__name__)
+    mcp = FlaskMCP(app, auto_discover=False)
+
+    @app.route("/ping")
+    def ping():
+        """Ping."""
+        return {"ok": True}
+
+    mcp.discover()
+    tools = _tools(mcp)
+    assert "ping" in tools
+    assert _call(tools["ping"]) == {"ok": True}
+
+
+def test_url_param_typed():
+    app = Flask(__name__)
+    mcp = FlaskMCP(app, auto_discover=False)
+
+    @app.route("/user/<int:uid>")
+    def user(uid):
+        """User."""
+        return {"id": uid}
+
+    mcp.discover()
+    tools = _tools(mcp)
+    sig = inspect.signature(_fn(tools["user"]))
+    assert sig.parameters["uid"].annotation is int
+    assert _call(tools["user"], uid=5) == {"id": 5}
+
+
+def test_methods_not_collapsed_get_and_post():
+    app = Flask(__name__)
+    mcp = FlaskMCP(app, auto_discover=False, read_only=False)
+
+    @app.route("/items", methods=["GET", "POST"])
+    def items():
+        if request.method == "POST":
+            return {"method": "POST", "body": request.get_json(silent=True)}
+        return {"method": "GET"}
+
+    mcp.discover()
+    names = set(_tools(mcp).keys())
+    # must expose both methods (either distinct names or at least POST reachable)
+    assert any("post" in n for n in names)
+    assert any("get" in n or n == "items" for n in names)
+    # call POST
+    post_name = [n for n in names if "post" in n][0]
+    res = _call(_tools(mcp)[post_name], body={"x": 1})
+    assert res["method"] == "POST"
+    assert res["body"] == {"x": 1}
+
+
+def test_before_request_auth_not_bypassed():
+    app = Flask(__name__)
+    mcp = FlaskMCP(app, auto_discover=False)
+
+    @app.before_request
+    def guard():
+        abort(403)
+
+    @app.route("/secret")
+    def secret():
+        return {"secret": "TOPSECRET"}
+
+    mcp.discover()
+    res = _call(_tools(mcp)["secret"])
+    # must NOT leak secret; must surface error
+    assert isinstance(res, dict)
+    assert res.get("error") is True
+    assert res.get("status_code") == 403
+    assert "TOPSECRET" not in str(res)
+
+
+def test_abort_returns_structured_error_not_exception():
+    app = Flask(__name__)
+    mcp = FlaskMCP(app, auto_discover=False)
+
+    @app.route("/missing")
+    def missing():
+        abort(404)
+
+    mcp.discover()
+    res = _call(_tools(mcp)["missing"])
+    assert isinstance(res, dict)
+    assert res.get("status_code") == 404
+    assert res.get("error") is True
+
+
+def test_status_code_preserved_for_non_200():
+    app = Flask(__name__)
+    mcp = FlaskMCP(app, auto_discover=False)
+
+    @app.route("/created", methods=["POST"])
+    def created():
+        return {"x": 1}, 201
+
+    mcp.discover()
+    tools = _tools(mcp)
+    # find the POST tool
+    name = [n for n in tools if "created" in n][0]
+    res = _call(tools[name], body={})
+    assert isinstance(res, dict)
+    assert res.get("status_code") == 201
+    assert res.get("body") == {"x": 1}
+
+
+def test_post_without_body_does_not_415():
+    app = Flask(__name__)
+    mcp = FlaskMCP(app, auto_discover=False)
+
+    @app.route("/echo", methods=["POST"])
+    def echo():
+        payload = request.get_json(silent=True)
+        return {"got": payload}
+
+    mcp.discover()
+    name = [n for n in _tools(mcp) if "echo" in n][0]
+    res = _call(_tools(mcp)[name])  # no body
+    assert isinstance(res, dict)
+    assert res.get("status_code", 200) < 400
+    assert res.get("got") is None
+
+
+def test_query_params_supported():
+    app = Flask(__name__)
+    mcp = FlaskMCP(app, auto_discover=False)
+
+    @app.route("/search")
+    def search():
+        return {"q": request.args.get("q"), "limit": request.args.get("limit")}
+
+    mcp.discover()
+    tools = _tools(mcp)
+    sig = inspect.signature(_fn(tools["search"]))
+    assert "query" in sig.parameters
+    res = _call(tools["search"], query={"q": "hello", "limit": "2"})
+    assert res == {"q": "hello", "limit": "2"}
+
+
+def test_blueprint_name_sanitized():
+    from flask import Blueprint
+    app = Flask(__name__)
+    bp = Blueprint("admin", __name__)
+
+    @bp.route("/wipe")
+    def wipe():
+        return {"ok": True}
+
+    app.register_blueprint(bp)
+    mcp = FlaskMCP(app, auto_discover=False)
+    mcp.discover()
+    names = list(_tools(mcp).keys())
+    assert any("wipe" in n for n in names)
+    assert all("." not in n for n in names)
+
+
+def test_include_allowlist():
+    app = Flask(__name__)
+    mcp = FlaskMCP(app, auto_discover=False, include=["public"])
+
+    @app.route("/public")
+    def public():
+        return {"ok": True}
+
+    @app.route("/secret")
+    def secret():
+        return {"no": True}
+
+    mcp.discover()
+    names = set(_tools(mcp).keys())
+    assert "public" in names
+    assert "secret" not in names
+
+
+def test_exclude():
+    app = Flask(__name__)
+    mcp = FlaskMCP(app, auto_discover=False, exclude=["secret"])
+
+    @app.route("/public")
+    def public():
+        return {"ok": True}
+
+    @app.route("/secret")
+    def secret():
+        return {"no": True}
+
+    mcp.discover()
+    names = set(_tools(mcp).keys())
+    assert "public" in names
+    assert "secret" not in names
+
+
+def test_read_only_skips_mutations():
+    app = Flask(__name__)
+    mcp = FlaskMCP(app, auto_discover=False, read_only=True)
+
+    @app.route("/items", methods=["GET", "POST"])
+    def items():
+        return {"ok": True}
+
+    mcp.discover()
+    names = list(_tools(mcp).keys())
+    assert all("post" not in n.lower() for n in names)
+    assert len(names) == 1

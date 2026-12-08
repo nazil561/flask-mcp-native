@@ -1,111 +1,257 @@
-from __future__ import annotations
-import asyncio, inspect, re
-from typing import Any, Callable, Optional
+﻿from __future__ import annotations
+
+import asyncio
+import inspect
+import re
+from typing import Any
+
 from flask import Flask
-from mcp.server.fastmcp import FastMCP
+
+try:
+    # mcp >= 2.x (FastMCP renamed/moved in some layouts); keep fallback for 1.x
+    from mcp.server.fastmcp import FastMCP  # type: ignore
+except Exception:  # pragma: no cover
+    from mcp.server import FastMCP  # type: ignore
+
 
 _CONVERTER_TYPES = {
-    "IntegerConverter": int, "FloatConverter": float,
-    "StringConverter": str, "AnyConverter": str,
-    "PathConverter": str, "UnicodeConverter": str,
+    "IntegerConverter": int,
+    "FloatConverter": float,
+    "StringConverter": str,
+    "AnyConverter": str,
+    "PathConverter": str,
+    "UnicodeConverter": str,
+    "UUIDConverter": str,
 }
 
-def _build_path(rule_str, kwargs):
-    def repl(m):
-        name = m.group(1).split(":")[-1]
+
+def _build_path(rule_str: str, kwargs: dict[str, Any]) -> str:
+    def repl(m: re.Match[str]) -> str:
+        token = m.group(1)
+        name = token.split(":")[-1]
         return str(kwargs[name])
+
     return re.sub(r"<([^>]+)>", repl, rule_str)
 
-def _arg_type(rule, name):
+
+def _arg_type(rule: Any, name: str) -> type:
     conv = getattr(rule, "_converters", {}).get(name)
-    return _CONVERTER_TYPES.get(type(conv).__name__, str) if conv else str
+    if conv is None:
+        return str
+    return _CONVERTER_TYPES.get(type(conv).__name__, str)
+
+
+def _sanitize_name(*parts: str) -> str:
+    name = "_".join(p for p in parts if p)
+    name = re.sub(r"[^a-zA-Z0-9_-]+", "_", name)
+    name = re.sub(r"_+", "_", name).strip("_")
+    return name or "tool"
+
+
+def _json_safe(value: Any) -> Any:
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    if isinstance(value, dict):
+        return {str(k): _json_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(v) for v in value]
+    return str(value)
+
 
 class FlaskMCP:
-    def __init__(self, app=None, name=None, auto_discover=True):
-        self.app = None
+    def __init__(
+        self,
+        app: Flask | None = None,
+        name: str | None = None,
+        *,
+        auto_discover: bool = True,
+        include: list[str] | tuple[str, ...] | None = None,
+        exclude: list[str] | tuple[str, ...] | None = None,
+        read_only: bool = False,
+    ):
+        self.app: Flask | None = None
         self.mcp = FastMCP(name or "flask-mcp-native")
         self._auto_discover = auto_discover
+        self._include = list(include) if include else None
+        self._exclude = set(exclude or [])
+        self._read_only = read_only
         self._discovered = False
+        self._registered_names: set[str] = set()
         if app is not None:
             self.init_app(app, auto_discover=auto_discover)
 
     @property
-    def _tool_manager(self):
+    def _tool_manager(self) -> Any:
         return self.mcp._tool_manager
 
-    def init_app(self, app, auto_discover=True):
+    def init_app(self, app: Flask, *, auto_discover: bool | None = None) -> None:
         self.app = app
-        self._auto_discover = auto_discover
+        if auto_discover is not None:
+            self._auto_discover = auto_discover
         self._discovered = False
         if not hasattr(app, "extensions"):
             app.extensions = {}
         app.extensions["flask_mcp_native"] = self
 
-    def discover(self):
+    def discover(self) -> None:
+        """(Re)discover routes and register tools. Safe to call to refresh."""
         self._discovered = False
-        self._ensure_discovered()
+        self._discover_routes()
+        self._discovered = True
 
-    def _ensure_discovered(self):
+    def _ensure_discovered(self) -> None:
         if self._discovered or not self._auto_discover or self.app is None:
             return
         self._discover_routes()
         self._discovered = True
 
-    def _discover_routes(self):
+    def _route_allowed(self, rule: Any) -> bool:
+        endpoint = rule.endpoint
+        rule_str = rule.rule
+        if endpoint == "static":
+            return False
+        if self._include is not None:
+            return endpoint in self._include or rule_str in self._include
+        if endpoint in self._exclude or rule_str in self._exclude:
+            return False
+        return True
+
+    def _discover_routes(self) -> None:
+        assert self.app is not None
         for rule in self.app.url_map.iter_rules():
-            if rule.endpoint == "static":
+            if not self._route_allowed(rule):
                 continue
             view = self.app.view_functions.get(rule.endpoint)
-            if view is not None:
-                self._register_route_tool(rule, view)
+            if view is None:
+                continue
+            self._register_route_tools(rule, view)
 
-    def _register_route_tool(self, rule, view):
-        methods = rule.methods - {"HEAD", "OPTIONS"}
-        if not methods:
-            return
-        method = sorted(methods)[0]
-        app, rule_str = self.app, rule.rule
-        tool_name = rule.endpoint.replace("_", "-")
+    def _register_route_tools(self, rule: Any, view: Any) -> None:
+        methods = sorted((rule.methods or set()) - {"HEAD", "OPTIONS"})
+        if self._read_only:
+            methods = [m for m in methods if m in ("GET",)]
+        for method in methods:
+            self._register_route_tool(rule, view, method)
+
+    def _register_route_tool(self, rule: Any, view: Any, method: str) -> None:
+        assert self.app is not None
+        app = self.app
+        rule_str: str = rule.rule
         arg_names = list(rule.arguments)
         needs_body = method in ("POST", "PUT", "PATCH")
 
-        params = [inspect.Parameter(a, inspect.Parameter.POSITIONAL_OR_KEYWORD,
-                                     annotation=_arg_type(rule, a)) for a in arg_names]
+        # name: single-method routes keep endpoint name for compat; multi-method get suffix
+        methods = sorted((rule.methods or set()) - {"HEAD", "OPTIONS"})
+        if len(methods) == 1:
+            tool_name = _sanitize_name(rule.endpoint)
+        else:
+            tool_name = _sanitize_name(method.lower(), rule.endpoint)
+        # avoid silent collision: if already registered, skip (idempotent rediscover)
+        if tool_name in self._registered_names:
+            alt = _sanitize_name(method.lower(), rule.endpoint)
+            if alt in self._registered_names:
+                return  # already registered; keep existing (refresh-safe)
+            tool_name = alt
+
+        params: list[inspect.Parameter] = [
+            inspect.Parameter(
+                a,
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                annotation=_arg_type(rule, a),
+            )
+            for a in arg_names
+        ]
+        # optional query params for all methods
+        params.append(
+            inspect.Parameter(
+                "query",
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                annotation=dict[str, Any] | None,
+                default=None,
+            )
+        )
         if needs_body:
-            params.append(inspect.Parameter("body", inspect.Parameter.POSITIONAL_OR_KEYWORD,
-                                             annotation=dict, default=None))
+            params.append(
+                inspect.Parameter(
+                    "body",
+                    inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                    annotation=Any,
+                    default=None,
+                )
+            )
 
-        async def _tool(**kwargs):
-            path = _build_path(rule_str, kwargs) if arg_names else rule_str
-            body = kwargs.pop("body", None) if needs_body else None
+        def _make_call(m: str):
+            def run(
+                path_kwargs: dict[str, Any],
+                query: dict[str, Any] | None,
+                body: Any,
+            ) -> Any:
+                path = _build_path(rule_str, path_kwargs) if arg_names else rule_str
+                qs = query or {}
+                # pass json only when a body was actually provided; avoids 415 on empty body
+                req_kwargs: dict[str, Any] = {"method": m, "query_string": qs}
+                if body is not None:
+                    req_kwargs["json"] = body
+                client = app.test_client()
+                resp = client.open(path, **req_kwargs)
+
+                # Prefer JSON when possible
+                parsed: Any
+                is_json = resp.mimetype == "application/json" or (
+                    resp.content_type or ""
+                ).startswith("application/json")
+                if is_json:
+                    try:
+                        parsed = resp.get_json(silent=False)
+                    except Exception:
+                        parsed = resp.get_data(as_text=True)
+                else:
+                    text = resp.get_data(as_text=True)
+                    parsed = text
+
+                if resp.status_code >= 400:
+                    return {
+                        "error": True,
+                        "status_code": resp.status_code,
+                        "body": _json_safe(parsed),
+                    }
+
+                # For successful responses, return the parsed body directly (back-compat)
+                # but attach status when it's not the default 200? keep simple/compatible:
+                # return body; callers needing status can see non-200 still as body for 2xx.
+                # Better: if non-200 2xx, return structured so status is not lost.
+                if resp.status_code != 200:
+                    return {"status_code": resp.status_code, "body": _json_safe(parsed)}
+                return _json_safe(parsed)
+
+            return run
+
+        runner = _make_call(method)
+
+        async def _tool(**kwargs: Any) -> Any:
             path_kwargs = {k: kwargs[k] for k in arg_names if k in kwargs}
-            query = {k: v for k, v in kwargs.items() if k not in arg_names}
+            query = kwargs.get("query")
+            body = kwargs.get("body") if needs_body else None
+            return await asyncio.to_thread(runner, path_kwargs, query, body)
 
-            def run():
-                with app.test_request_context(path, method=method, json=body, query_string=query):
-                    result = view(**path_kwargs)
-                    if isinstance(result, tuple):
-                        result = result[0]
-                    if hasattr(result, "get_json"):
-                        try:
-                            return result.get_json()
-                        except Exception:
-                            return result.get_data(as_text=True)
-                    return result
-            return await asyncio.to_thread(run)
+        _tool.__signature__ = inspect.Signature(params)  # type: ignore[attr-defined]
+        _tool.__name__ = _sanitize_name(rule.endpoint)
+        _tool.__doc__ = (inspect.getdoc(view) or f"{method} {rule_str}").strip()
+        description = _tool.__doc__
 
-        _tool.__signature__ = inspect.Signature(params)
-        _tool.__name__ = rule.endpoint
-        _tool.__doc__ = view.__doc__ or f"{method} {rule_str}"
-        self.mcp.add_tool(_tool, name=tool_name, description=_tool.__doc__)
+        # Register; FastMCP forbids duplicate names. We made name unique above.
+        self.mcp.add_tool(_tool, name=tool_name, description=description)
+        self._registered_names.add(tool_name)
 
-    def tool(self, fn=None, *, name=None, description=None):
-        def decorator(func):
-            self.mcp.add_tool(func, name=name or func.__name__,
-                              description=description or func.__doc__)
+    def tool(self, fn: Any = None, *, name: str | None = None, description: str | None = None):
+        def decorator(func: Any) -> Any:
+            tool_name = name or func.__name__
+            self.mcp.add_tool(func, name=tool_name, description=description or func.__doc__)
+            self._registered_names.add(tool_name)
             return func
+
         return decorator(fn) if fn is not None else decorator
 
-    def run(self, transport="stdio", **kwargs):
+    def run(self, transport: str = "stdio", **kwargs: Any) -> None:
         self._ensure_discovered()
         self.mcp.run(transport=transport, **kwargs)
