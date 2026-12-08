@@ -421,3 +421,38 @@ def test_form_and_headers_supported():
     name = [n for n in _tools(mcp) if "submit" in n][0]
     res = _call(_tools(mcp)[name], form={"name": "nazil"}, headers={"X-Test": "1"})
     assert res == {"name": "nazil", "ua": "1"}
+
+def test_rate_limit_per_tool_scope():
+    app = Flask(__name__)
+    mcp = FlaskMCP(app, auto_discover=False, expose_all=True, rate_limit_per_minute=1, rate_limit_scope="tool")
+
+    @app.route("/a")
+    def a():
+        return {"a": True}
+
+    @app.route("/b")
+    def b():
+        return {"b": True}
+
+    mcp.discover()
+    tools = _tools(mcp)
+    assert _call(tools["a"]) == {"a": True}
+    assert _call(tools["b"]) == {"b": True}  # separate bucket
+    res = _call(tools["a"])
+    assert res["status_code"] == 429
+
+
+def test_require_mutation_confirmation_fail_closed():
+    app = Flask(__name__)
+    mcp = FlaskMCP(app, auto_discover=False, expose_all=True, read_only=False, require_mutation_confirmation=True)
+
+    @app.route("/do", methods=["POST"])
+    def do():
+        return {"ok": True}
+
+    mcp.discover()
+    name = [n for n in _tools(mcp) if "do" in n][0]
+    res = _call(_tools(mcp)[name], body={})
+    assert res["error"] is True
+    assert res["status_code"] == 400
+    assert "confirmation" in str(res["body"]).lower()

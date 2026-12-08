@@ -1,3 +1,12 @@
+## 0.2.2 - 2026-06-08
+
+### Added
+- `rate_limit_scope` ("global" or "tool") for per-tool throttling.
+- `require_mutation_confirmation` fail-closed option for mutating methods.
+
+### Docs
+- Clarified safeguard context fields and process-local limits in README.
+
 ## 0.2.1 - 2026-06-08
 
 ### Added

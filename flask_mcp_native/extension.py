@@ -79,6 +79,8 @@ class FlaskMCP:
         authorize: Callable[[dict[str, Any]], bool] | None = None,
         rate_limit_per_minute: int | None = None,
         confirm_mutations: Callable[[dict[str, Any]], bool] | None = None,
+        require_mutation_confirmation: bool = False,
+        rate_limit_scope: str = "global",
     ):
         """Expose Flask routes as MCP tools.
 
@@ -89,8 +91,11 @@ class FlaskMCP:
 
         Optional safeguards:
         - authorize(ctx) -> bool: deny tool calls when False/exception.
-        - rate_limit_per_minute: simple global per-process limit.
+        - rate_limit_per_minute: simple per-process limit.
+        - rate_limit_scope: "global" (default) or "tool" (per-tool limit).
         - confirm_mutations(ctx) -> bool: gate mutating HTTP methods.
+        - require_mutation_confirmation: if True and no confirm_mutations hook is set,
+          mutating methods are denied (safe fail-closed).
         """
         self.app: Flask | None = None
         self.mcp = FastMCP(name or "flask-mcp-native")
@@ -102,9 +107,14 @@ class FlaskMCP:
         self._expose_all = expose_all
         self._authorize = authorize
         self._confirm_mutations = confirm_mutations
+        self._require_mutation_confirmation = require_mutation_confirmation
         self._rate_limit_per_minute = rate_limit_per_minute
+        self._rate_limit_scope = (rate_limit_scope or "global").lower()
+        if self._rate_limit_scope not in {"global", "tool"}:
+            raise ValueError("rate_limit_scope must be 'global' or 'tool'")
         self._rate_window_start = time.monotonic()
         self._rate_count = 0
+        self._rate_tool_windows: dict[str, tuple[float, int]] = {}
         self._rate_lock = threading.Lock()
         self._discovered = False
         self._registered_names: set[str] = set()
@@ -270,17 +280,26 @@ class FlaskMCP:
                     "has_body": body is not None,
                 }
 
-                # Rate limit (simple global per-minute window).
+                # Rate limit (simple per-process per-minute window).
                 if self._rate_limit_per_minute is not None:
                     limit = max(1, int(self._rate_limit_per_minute))
                     with self._rate_lock:
                         now = time.monotonic()
-                        if now - self._rate_window_start >= 60:
-                            self._rate_window_start = now
-                            self._rate_count = 0
-                        self._rate_count += 1
-                        if self._rate_count > limit:
-                            return {"error": True, "status_code": 429, "body": "Rate limit exceeded"}
+                        if self._rate_limit_scope == "tool":
+                            start, count = self._rate_tool_windows.get(tool_name_for_ctx, (now, 0))
+                            if now - start >= 60:
+                                start, count = now, 0
+                            count += 1
+                            self._rate_tool_windows[tool_name_for_ctx] = (start, count)
+                            over = count > limit
+                        else:
+                            if now - self._rate_window_start >= 60:
+                                self._rate_window_start = now
+                                self._rate_count = 0
+                            self._rate_count += 1
+                            over = self._rate_count > limit
+                    if over:
+                        return {"error": True, "status_code": 429, "body": "Rate limit exceeded"}
 
                 # Authorization hook.
                 if self._authorize is not None:
@@ -292,13 +311,16 @@ class FlaskMCP:
                         return {"error": True, "status_code": 403, "body": "Not authorized"}
 
                 # Confirmation gate for mutating methods.
-                if m in ("POST", "PUT", "PATCH", "DELETE") and self._confirm_mutations is not None:
-                    try:
-                        ok = bool(self._confirm_mutations(ctx))
-                    except Exception as e:
-                        return {"error": True, "status_code": 400, "body": f"Confirmation error: {e}"}
-                    if not ok:
-                        return {"error": True, "status_code": 400, "body": "Mutation not confirmed"}
+                if m in ("POST", "PUT", "PATCH", "DELETE"):
+                    if self._confirm_mutations is not None:
+                        try:
+                            ok = bool(self._confirm_mutations(ctx))
+                        except Exception as e:
+                            return {"error": True, "status_code": 400, "body": f"Confirmation error: {e}"}
+                        if not ok:
+                            return {"error": True, "status_code": 400, "body": "Mutation not confirmed"}
+                    elif self._require_mutation_confirmation:
+                        return {"error": True, "status_code": 400, "body": "Mutation confirmation required"}
 
                 req_kwargs: dict[str, Any] = {"method": m, "query_string": qs}
                 if body is not None:

@@ -108,13 +108,18 @@ mcp = FlaskMCP(
     app,
     include=["hello", "add"],
     authorize=lambda ctx: ctx["tool"] in {"hello", "add"},   # deny/allow per call
-    rate_limit_per_minute=60,                                # basic global throttle
-    confirm_mutations=lambda ctx: False,                     # require explicit confirmation gate
+    rate_limit_per_minute=60,                                # per-process throttle
+    rate_limit_scope="tool",                                 # "global" (default) or "tool"
+    require_mutation_confirmation=True,                      # fail-closed for mutating methods
+    confirm_mutations=lambda ctx: my_approval_flow(ctx),     # optional custom confirmation hook
     max_response_bytes=256_000,                              # cap tool output size
 )
 ```
 
-For mutating routes that need form data or custom headers, tool calls accept `body=`, `form=`, `data=`, and `headers=`.
+Notes:
+- `authorize` / `confirm_mutations` receive a context dict (`tool`, `method`, `endpoint`, `rule`, `path`, `query`, `has_body`).
+- For mutating routes, tool calls accept `body=`, `form=`, `data=`, and `headers=`.
+- Safeguards are **process-local** (good for a single MCP server process). For multi-worker/networked deployments, enforce auth/rate-limits at the infrastructure layer too.
 
 `include` entries may be endpoint names or route rules (e.g. `"/hello/<name>"`).
 
