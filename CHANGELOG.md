@@ -1,3 +1,9 @@
+## 0.2.3 - 2026-06-08
+
+### Fixed
+- MCP SDK 2.x compatibility (`FastMCP` renamed to `MCPServer`) while keeping 1.x support.
+- CI/test compatibility across supported MCP versions.
+
 ## 0.2.2 - 2026-06-08
 
 ### Added

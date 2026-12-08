@@ -11,11 +11,17 @@ from urllib.parse import quote
 
 from flask import Flask
 
-try:
-    # mcp >= 2.x (FastMCP renamed/moved in some layouts); keep fallback for 1.x
-    from mcp.server.fastmcp import FastMCP  # type: ignore
+# MCP SDK compatibility:
+# - mcp 1.x: FastMCP in mcp.server.fastmcp
+# - mcp 2.x: MCPServer (FastMCP renamed/moved); keep FastMCP fallback for 1.x
+_MCPServer: Any = None
+try:  # mcp 2.x
+    from mcp.server.mcpserver import MCPServer as _MCPServer  # type: ignore
 except Exception:  # pragma: no cover
-    from mcp.server import FastMCP  # type: ignore
+    try:  # mcp 1.x
+        from mcp.server.fastmcp import FastMCP as _MCPServer  # type: ignore
+    except Exception:  # pragma: no cover
+        from mcp.server import FastMCP as _MCPServer  # type: ignore
 
 
 _CONVERTER_TYPES = {
@@ -100,7 +106,7 @@ class FlaskMCP:
           mutating methods are denied (safe fail-closed).
         """
         self.app: Flask | None = None
-        self.mcp = FastMCP(name or "flask-mcp-native")
+        self.mcp = _MCPServer(name or "flask-mcp-native")
         self._auto_discover = auto_discover
         self._include = list(include) if include else None
         self._exclude = set(exclude or [])
@@ -129,7 +135,11 @@ class FlaskMCP:
 
     @property
     def _tool_manager(self) -> Any:
-        return getattr(self.mcp, "_tool_manager", None)
+        tm = getattr(self.mcp, "_tool_manager", None)
+        if tm is not None:
+            return tm
+        # mcp 2.x MCPServer may expose tool manager differently in future; best-effort.
+        return getattr(self.mcp, "tool_manager", None)
 
     def init_app(self, app: Flask, *, auto_discover: bool | None = None) -> None:
         self.app = app
