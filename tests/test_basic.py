@@ -7,7 +7,7 @@ def _fn(tool):
 
 def test_lazy_discovery():
     app = Flask(__name__)
-    mcp = FlaskMCP(app)
+    mcp = FlaskMCP(app, expose_all=True)
     @app.route("/ping")
     def ping():
         """Ping."""
@@ -17,7 +17,7 @@ def test_lazy_discovery():
 
 def test_url_param_typed():
     app = Flask(__name__)
-    mcp = FlaskMCP(app)
+    mcp = FlaskMCP(app, expose_all=True)
     @app.route("/user/<int:uid>")
     def user(uid):
         """User."""

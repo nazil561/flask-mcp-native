@@ -2,7 +2,8 @@ from flask import Flask, jsonify, request
 from flask_mcp_native import FlaskMCP
 
 app = Flask(__name__)
-mcp = FlaskMCP(app, name="demo-mcp")
+# explicit allowlist is required (deny-by-default); include mutating routes intentionally
+mcp = FlaskMCP(app, name="demo-mcp", include=["hello", "user", "add", "multiply"], read_only=False)
 
 @app.route("/hello")
 def hello():

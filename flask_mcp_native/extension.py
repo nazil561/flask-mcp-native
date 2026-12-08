@@ -2,8 +2,11 @@
 
 import asyncio
 import inspect
+import json as _json
 import re
+import threading
 from typing import Any
+from urllib.parse import quote
 
 from flask import Flask
 
@@ -29,7 +32,9 @@ def _build_path(rule_str: str, kwargs: dict[str, Any]) -> str:
     def repl(m: re.Match[str]) -> str:
         token = m.group(1)
         name = token.split(":")[-1]
-        return str(kwargs[name])
+        if name not in kwargs:
+            raise ValueError(f"Missing path parameter: {name}")
+        return quote(str(kwargs[name]), safe="/")
 
     return re.sub(r"<([^>]+)>", repl, rule_str)
 
@@ -68,12 +73,15 @@ class FlaskMCP:
         include: list[str] | tuple[str, ...] | None = None,
         exclude: list[str] | tuple[str, ...] | None = None,
         read_only: bool = True,
+        max_response_bytes: int = 256_000,
+        expose_all: bool = False,
     ):
         """Expose Flask routes as MCP tools.
 
-        Security defaults: read_only=True (only GET routes exposed). For real
-        agent-facing use, also pass an explicit include= allowlist. Set
-        read_only=False to expose mutating methods.
+        Security defaults: read_only=True (GET only). For real agent-facing use,
+        pass an explicit include= allowlist. If include is omitted, all routes
+        (subject to read_only/exclude) are exposed only when expose_all=True;
+        otherwise discover() raises to prevent accidental exposure.
         """
         self.app: Flask | None = None
         self.mcp = FastMCP(name or "flask-mcp-native")
@@ -81,16 +89,19 @@ class FlaskMCP:
         self._include = list(include) if include else None
         self._exclude = set(exclude or [])
         self._read_only = read_only
+        self._max_response_bytes = max(1024, int(max_response_bytes))
+        self._expose_all = expose_all
         self._discovered = False
         self._registered_names: set[str] = set()
         self._registered_keys: set[tuple[str, str, str]] = set()
         self._client: Any = None
+        self._client_lock = threading.Lock()
         if app is not None:
             self.init_app(app, auto_discover=auto_discover)
 
     @property
     def _tool_manager(self) -> Any:
-        return self.mcp._tool_manager
+        return getattr(self.mcp, "_tool_manager", None)
 
     def init_app(self, app: Flask, *, auto_discover: bool | None = None) -> None:
         self.app = app
@@ -119,14 +130,20 @@ class FlaskMCP:
         rule_str = rule.rule
         if endpoint == "static":
             return False
-        if self._include is not None:
-            return endpoint in self._include or rule_str in self._include
         if endpoint in self._exclude or rule_str in self._exclude:
             return False
-        return True
+        if self._include is not None:
+            return endpoint in self._include or rule_str in self._include
+        return bool(self._expose_all)
 
     def _discover_routes(self) -> None:
-        assert self.app is not None
+        if self.app is None:
+            raise RuntimeError("FlaskMCP.init_app(app) must be called before discover()/run()")
+        if self._include is None and not self._expose_all:
+            raise ValueError(
+                "Refusing to auto-expose routes without an allowlist. "
+                "Pass include=[...] (recommended) or expose_all=True to expose routes intentionally."
+            )
         for rule in self.app.url_map.iter_rules():
             if not self._route_allowed(rule):
                 continue
@@ -206,35 +223,50 @@ class FlaskMCP:
                 if body is not None:
                     req_kwargs["json"] = body
                 client = self._client or app.test_client()
-                resp = client.open(path, **req_kwargs)
+                with self._client_lock:
+                    resp = client.open(path, **req_kwargs)
+                    raw = resp.get_data()
+                    status_code = resp.status_code
+                    mimetype = resp.mimetype
+                    content_type = resp.content_type or ""
 
-                # Prefer JSON when possible
+                # Cap response size to protect agent context/memory.
+                truncated = False
+                if len(raw) > self._max_response_bytes:
+                    raw = raw[: self._max_response_bytes]
+                    truncated = True
+
+                # Prefer JSON when possible.
                 parsed: Any
-                is_json = resp.mimetype == "application/json" or (
-                    resp.content_type or ""
-                ).startswith("application/json")
-                if is_json:
+                is_json = mimetype == "application/json" or content_type.startswith("application/json")
+                text = raw.decode("utf-8", errors="replace")
+                if is_json and not truncated:
                     try:
-                        parsed = resp.get_json(silent=False)
+                        parsed = _json.loads(text)
                     except Exception:
-                        parsed = resp.get_data(as_text=True)
+                        parsed = text
                 else:
-                    text = resp.get_data(as_text=True)
                     parsed = text
+                    if truncated:
+                        parsed = text + "\n...[truncated]"
 
-                if resp.status_code >= 400:
-                    return {
+                if status_code >= 400:
+                    out = {
                         "error": True,
-                        "status_code": resp.status_code,
+                        "status_code": status_code,
                         "body": _json_safe(parsed),
                     }
+                    if truncated:
+                        out["truncated"] = True
+                    return out
 
-                # For successful responses, return the parsed body directly (back-compat)
-                # but attach status when it's not the default 200? keep simple/compatible:
-                # return body; callers needing status can see non-200 still as body for 2xx.
-                # Better: if non-200 2xx, return structured so status is not lost.
-                if resp.status_code != 200:
-                    return {"status_code": resp.status_code, "body": _json_safe(parsed)}
+                # For successful responses, return parsed body directly (back-compat).
+                # If non-200 2xx or truncated, return structured so info is not lost.
+                if status_code != 200 or truncated:
+                    out = {"status_code": status_code, "body": _json_safe(parsed)}
+                    if truncated:
+                        out["truncated"] = True
+                    return out
                 return _json_safe(parsed)
 
             return run

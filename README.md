@@ -9,7 +9,7 @@
 
 **Status:** `v0.1.1` — early release. Core is tested. See [Limitations](#limitations-v011) before production use.
 
-> **Security default:** `read_only=True` (only GET routes exposed). For real agent-facing use pass an explicit `include=[...]` allowlist.
+> **Security defaults (v0.2 behavior on main):** `read_only=True` (GET only) and `discover()`/`run()` refuses to expose routes unless you pass `include=[...]` (recommended) or `expose_all=True`. This prevents accidental exposure of unintended endpoints.
 
 ---
 
@@ -45,7 +45,7 @@ from flask import Flask
 from flask_mcp_native import FlaskMCP
 
 app = Flask(__name__)
-mcp = FlaskMCP(app, name="my-api")
+mcp = FlaskMCP(app, name="my-api", include=["hello", "add"])  # explicit allowlist (recommended)
 
 @app.route("/hello/<name>")
 def hello(name: str):
@@ -92,13 +92,16 @@ def create_item():
 
 ### Controlling exposure (important)
 
-By default the library is **read-only** (`read_only=True`). For real apps you should also use an explicit allowlist:
+The library is **deny-by-default for discovery**. Pick what to expose:
 
 ```python
-mcp = FlaskMCP(app, include=["hello", "add"])            # only these endpoints (recommended)
-mcp = FlaskMCP(app, include=["hello"], read_only=False)  # allow mutating routes too (explicit)
-mcp = FlaskMCP(app, exclude=["admin_delete"])           # deny specific endpoints
+mcp = FlaskMCP(app, include=["hello", "add"])                      # recommended: explicit allowlist (GET-only by default)
+mcp = FlaskMCP(app, include=["hello", "items"], read_only=False)   # allow mutating routes too (explicit)
+mcp = FlaskMCP(app, expose_all=True)                                  # expose all GET routes (use only for trusted/local dev)
+mcp = FlaskMCP(app, expose_all=True, read_only=False)                 # expose everything (dangerous; avoid for agents)
 ```
+
+`include` entries may be endpoint names or route rules (e.g. `"/hello/<name>"`).
 
 `include` entries may be endpoint names or route rules (e.g. `"/hello/<name>"`).
 
@@ -118,7 +121,8 @@ mcp = FlaskMCP(app, exclude=["admin_delete"])           # deny specific endpoint
 - **No built-in MCP auth layer.** Rely on your Flask `before_request` / auth decorators (they are enforced) and/or run behind a trusted host.
 - **Schema is basic.** Argument types come from URL converters; request/response bodies are not fully JSON-schema-described.
 - **Sync WSGI execution.** Route calls run in a worker thread via a persistent Flask test client (cookies/session persist across tool calls).
-- **Exposure: safe-by-default is partial.** Default is `read_only=True` (GET only). You should still use `include=` for real agent-facing apps; do not expose destructive routes without confirmation. Set `read_only=False` only when you intentionally want mutating tools.
+- **Exposure:** `read_only=True` by default and `include=` (allowlist) is required unless `expose_all=True` is set explicitly. Do not expose destructive routes to agents without confirmation.
+- **Response size:** tool responses are capped (`max_response_bytes`, default 256k) to avoid blowing agent context/memory.
 
 ---
 

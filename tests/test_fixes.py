@@ -27,7 +27,7 @@ def _call(tool, **kwargs):
 
 def test_get_route_basic():
     app = Flask(__name__)
-    mcp = FlaskMCP(app, auto_discover=False)
+    mcp = FlaskMCP(app, auto_discover=False, expose_all=True)
 
     @app.route("/ping")
     def ping():
@@ -42,7 +42,7 @@ def test_get_route_basic():
 
 def test_url_param_typed():
     app = Flask(__name__)
-    mcp = FlaskMCP(app, auto_discover=False)
+    mcp = FlaskMCP(app, auto_discover=False, expose_all=True)
 
     @app.route("/user/<int:uid>")
     def user(uid):
@@ -58,7 +58,7 @@ def test_url_param_typed():
 
 def test_methods_not_collapsed_get_and_post():
     app = Flask(__name__)
-    mcp = FlaskMCP(app, auto_discover=False, read_only=False)
+    mcp = FlaskMCP(app, auto_discover=False, read_only=False, expose_all=True)
 
     @app.route("/items", methods=["GET", "POST"])
     def items():
@@ -80,7 +80,7 @@ def test_methods_not_collapsed_get_and_post():
 
 def test_before_request_auth_not_bypassed():
     app = Flask(__name__)
-    mcp = FlaskMCP(app, auto_discover=False)
+    mcp = FlaskMCP(app, auto_discover=False, expose_all=True)
 
     @app.before_request
     def guard():
@@ -101,7 +101,7 @@ def test_before_request_auth_not_bypassed():
 
 def test_abort_returns_structured_error_not_exception():
     app = Flask(__name__)
-    mcp = FlaskMCP(app, auto_discover=False)
+    mcp = FlaskMCP(app, auto_discover=False, expose_all=True)
 
     @app.route("/missing")
     def missing():
@@ -116,7 +116,7 @@ def test_abort_returns_structured_error_not_exception():
 
 def test_status_code_preserved_for_non_200():
     app = Flask(__name__)
-    mcp = FlaskMCP(app, auto_discover=False, read_only=False)
+    mcp = FlaskMCP(app, auto_discover=False, read_only=False, expose_all=True)
 
     @app.route("/created", methods=["POST"])
     def created():
@@ -134,7 +134,7 @@ def test_status_code_preserved_for_non_200():
 
 def test_post_without_body_does_not_415():
     app = Flask(__name__)
-    mcp = FlaskMCP(app, auto_discover=False, read_only=False)
+    mcp = FlaskMCP(app, auto_discover=False, read_only=False, expose_all=True)
 
     @app.route("/echo", methods=["POST"])
     def echo():
@@ -151,7 +151,7 @@ def test_post_without_body_does_not_415():
 
 def test_query_params_supported():
     app = Flask(__name__)
-    mcp = FlaskMCP(app, auto_discover=False)
+    mcp = FlaskMCP(app, auto_discover=False, expose_all=True)
 
     @app.route("/search")
     def search():
@@ -175,7 +175,7 @@ def test_blueprint_name_sanitized():
         return {"ok": True}
 
     app.register_blueprint(bp)
-    mcp = FlaskMCP(app, auto_discover=False)
+    mcp = FlaskMCP(app, auto_discover=False, expose_all=True)
     mcp.discover()
     names = list(_tools(mcp).keys())
     assert any("wipe" in n for n in names)
@@ -202,7 +202,7 @@ def test_include_allowlist():
 
 def test_exclude():
     app = Flask(__name__)
-    mcp = FlaskMCP(app, auto_discover=False, exclude=["secret"])
+    mcp = FlaskMCP(app, auto_discover=False, exclude=["secret"], expose_all=True)
 
     @app.route("/public")
     def public():
@@ -220,7 +220,7 @@ def test_exclude():
 
 def test_read_only_skips_mutations():
     app = Flask(__name__)
-    mcp = FlaskMCP(app, auto_discover=False, read_only=True)
+    mcp = FlaskMCP(app, auto_discover=False, read_only=True, expose_all=True)
 
     @app.route("/items", methods=["GET", "POST"])
     def items():
@@ -233,7 +233,7 @@ def test_read_only_skips_mutations():
 
 def test_default_read_only_blocks_mutations():
     app = Flask(__name__)
-    mcp = FlaskMCP(app)  # default read_only=True
+    mcp = FlaskMCP(app, expose_all=True)  # default read_only=True
 
     @app.route("/items", methods=["GET", "POST"])
     def items():
@@ -248,7 +248,7 @@ def test_default_read_only_blocks_mutations():
 def test_session_persists_across_tool_calls():
     app = Flask(__name__)
     app.secret_key = "test-secret"
-    mcp = FlaskMCP(app, auto_discover=False, read_only=False)
+    mcp = FlaskMCP(app, auto_discover=False, read_only=False, expose_all=True)
 
     @app.route("/login", methods=["POST"])
     def login():
@@ -268,7 +268,7 @@ def test_session_persists_across_tool_calls():
 
 def test_discover_is_idempotent_no_duplicate_tools():
     app = Flask(__name__)
-    mcp = FlaskMCP(app, auto_discover=False)
+    mcp = FlaskMCP(app, auto_discover=False, expose_all=True)
 
     @app.route("/ping")
     def ping():
@@ -283,7 +283,7 @@ def test_discover_is_idempotent_no_duplicate_tools():
 
 def test_manual_tool_name_sanitized_and_conflict_rejected():
     app = Flask(__name__)
-    mcp = FlaskMCP(app, auto_discover=False)
+    mcp = FlaskMCP(app, auto_discover=False, expose_all=True)
 
     @mcp.tool(name="bad.name")
     def f():
@@ -301,7 +301,7 @@ def test_manual_tool_name_sanitized_and_conflict_rejected():
 
 def test_query_annotation_is_dict():
     app = Flask(__name__)
-    mcp = FlaskMCP(app, auto_discover=False)
+    mcp = FlaskMCP(app, auto_discover=False, expose_all=True)
 
     @app.route("/s")
     def s():
@@ -310,3 +310,41 @@ def test_query_annotation_is_dict():
     mcp.discover()
     sig = inspect.signature(_fn(_tools(mcp)["s"]))
     assert sig.parameters["query"].annotation is dict
+
+def test_default_discover_requires_allowlist_or_expose_all():
+    app = Flask(__name__)
+    mcp = FlaskMCP(app, auto_discover=False)
+
+    @app.route("/ping")
+    def ping():
+        return {"ok": True}
+
+    with pytest.raises(ValueError):
+        mcp.discover()
+
+
+def test_expose_all_allows_discovery_without_include():
+    app = Flask(__name__)
+    mcp = FlaskMCP(app, auto_discover=False, expose_all=True)
+
+    @app.route("/ping")
+    def ping():
+        return {"ok": True}
+
+    mcp.discover()
+    assert "ping" in _tools(mcp)
+
+
+def test_response_truncation():
+    app = Flask(__name__)
+    mcp = FlaskMCP(app, auto_discover=False, expose_all=True, max_response_bytes=1024)
+
+    @app.route("/big")
+    def big():
+        return {"blob": "x" * 5000}
+
+    mcp.discover()
+    res = _call(_tools(mcp)["big"])
+    assert isinstance(res, dict)
+    assert res.get("truncated") is True
+    assert res.get("status_code") == 200
