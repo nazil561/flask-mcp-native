@@ -67,8 +67,14 @@ class FlaskMCP:
         auto_discover: bool = True,
         include: list[str] | tuple[str, ...] | None = None,
         exclude: list[str] | tuple[str, ...] | None = None,
-        read_only: bool = False,
+        read_only: bool = True,
     ):
+        """Expose Flask routes as MCP tools.
+
+        Security defaults: read_only=True (only GET routes exposed). For real
+        agent-facing use, also pass an explicit include= allowlist. Set
+        read_only=False to expose mutating methods.
+        """
         self.app: Flask | None = None
         self.mcp = FastMCP(name or "flask-mcp-native")
         self._auto_discover = auto_discover
@@ -77,6 +83,8 @@ class FlaskMCP:
         self._read_only = read_only
         self._discovered = False
         self._registered_names: set[str] = set()
+        self._registered_keys: set[tuple[str, str, str]] = set()
+        self._client: Any = None
         if app is not None:
             self.init_app(app, auto_discover=auto_discover)
 
@@ -89,13 +97,14 @@ class FlaskMCP:
         if auto_discover is not None:
             self._auto_discover = auto_discover
         self._discovered = False
+        # persistent test client preserves cookies/session across tool calls
+        self._client = app.test_client()
         if not hasattr(app, "extensions"):
             app.extensions = {}
         app.extensions["flask_mcp_native"] = self
 
     def discover(self) -> None:
-        """(Re)discover routes and register tools. Safe to call to refresh."""
-        self._discovered = False
+        """(Re)discover routes and register tools. Idempotent/safe to call repeatedly."""
         self._discover_routes()
         self._discovered = True
 
@@ -140,18 +149,22 @@ class FlaskMCP:
         arg_names = list(rule.arguments)
         needs_body = method in ("POST", "PUT", "PATCH")
 
+        key = (rule.endpoint, method.upper(), rule_str)
+        if key in self._registered_keys:
+            return  # idempotent
+
         # name: single-method routes keep endpoint name for compat; multi-method get suffix
         methods = sorted((rule.methods or set()) - {"HEAD", "OPTIONS"})
-        if len(methods) == 1:
-            tool_name = _sanitize_name(rule.endpoint)
-        else:
-            tool_name = _sanitize_name(method.lower(), rule.endpoint)
-        # avoid silent collision: if already registered, skip (idempotent rediscover)
+        base_name = _sanitize_name(rule.endpoint) if len(methods) == 1 else _sanitize_name(method.lower(), rule.endpoint)
+        tool_name = base_name
         if tool_name in self._registered_names:
-            alt = _sanitize_name(method.lower(), rule.endpoint)
-            if alt in self._registered_names:
-                return  # already registered; keep existing (refresh-safe)
-            tool_name = alt
+            tool_name = _sanitize_name(method.lower(), rule.endpoint, rule_str)
+        if tool_name in self._registered_names:
+            i = 2
+            base = tool_name
+            while tool_name in self._registered_names:
+                tool_name = f"{base}_{i}"
+                i += 1
 
         params: list[inspect.Parameter] = [
             inspect.Parameter(
@@ -161,12 +174,12 @@ class FlaskMCP:
             )
             for a in arg_names
         ]
-        # optional query params for all methods
+        # optional query params for all methods (simple dict annotation for schema compat)
         params.append(
             inspect.Parameter(
                 "query",
                 inspect.Parameter.POSITIONAL_OR_KEYWORD,
-                annotation=dict[str, Any] | None,
+                annotation=dict,
                 default=None,
             )
         )
@@ -192,7 +205,7 @@ class FlaskMCP:
                 req_kwargs: dict[str, Any] = {"method": m, "query_string": qs}
                 if body is not None:
                     req_kwargs["json"] = body
-                client = app.test_client()
+                client = self._client or app.test_client()
                 resp = client.open(path, **req_kwargs)
 
                 # Prefer JSON when possible
@@ -242,10 +255,13 @@ class FlaskMCP:
         # Register; FastMCP forbids duplicate names. We made name unique above.
         self.mcp.add_tool(_tool, name=tool_name, description=description)
         self._registered_names.add(tool_name)
+        self._registered_keys.add(key)
 
     def tool(self, fn: Any = None, *, name: str | None = None, description: str | None = None):
         def decorator(func: Any) -> Any:
-            tool_name = name or func.__name__
+            tool_name = _sanitize_name(name or func.__name__)
+            if tool_name in self._registered_names:
+                raise ValueError(f"Tool name already registered: {tool_name}")
             self.mcp.add_tool(func, name=tool_name, description=description or func.__doc__)
             self._registered_names.add(tool_name)
             return func

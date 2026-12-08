@@ -1,4 +1,9 @@
-import os, sys
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+"""Run the demo Flask app as an MCP (stdio) server.
+
+Usage:
+    python mcp_server.py
+"""
 from examples.demo_app import mcp
-mcp.run(transport="stdio")
+
+if __name__ == "__main__":
+    mcp.run(transport="stdio")

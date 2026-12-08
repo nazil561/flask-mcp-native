@@ -1,2 +1,5 @@
+"""Run the demo Flask app as a normal web server."""
 from examples.demo_app import app
-app.run(port=5000)
+
+if __name__ == "__main__":
+    app.run(port=5000)

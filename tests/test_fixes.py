@@ -1,8 +1,8 @@
-﻿import asyncio
+import asyncio
 import inspect
 
 import pytest
-from flask import Flask, abort, jsonify, request
+from flask import Flask, abort, request, session
 
 from flask_mcp_native import FlaskMCP
 
@@ -116,7 +116,7 @@ def test_abort_returns_structured_error_not_exception():
 
 def test_status_code_preserved_for_non_200():
     app = Flask(__name__)
-    mcp = FlaskMCP(app, auto_discover=False)
+    mcp = FlaskMCP(app, auto_discover=False, read_only=False)
 
     @app.route("/created", methods=["POST"])
     def created():
@@ -134,7 +134,7 @@ def test_status_code_preserved_for_non_200():
 
 def test_post_without_body_does_not_415():
     app = Flask(__name__)
-    mcp = FlaskMCP(app, auto_discover=False)
+    mcp = FlaskMCP(app, auto_discover=False, read_only=False)
 
     @app.route("/echo", methods=["POST"])
     def echo():
@@ -230,3 +230,83 @@ def test_read_only_skips_mutations():
     names = list(_tools(mcp).keys())
     assert all("post" not in n.lower() for n in names)
     assert len(names) == 1
+
+def test_default_read_only_blocks_mutations():
+    app = Flask(__name__)
+    mcp = FlaskMCP(app)  # default read_only=True
+
+    @app.route("/items", methods=["GET", "POST"])
+    def items():
+        return {"ok": True}
+
+    mcp.discover()
+    names = list(_tools(mcp).keys())
+    assert any("items" in n for n in names)
+    assert all("post" not in n.lower() for n in names)
+
+
+def test_session_persists_across_tool_calls():
+    app = Flask(__name__)
+    app.secret_key = "test-secret"
+    mcp = FlaskMCP(app, auto_discover=False, read_only=False)
+
+    @app.route("/login", methods=["POST"])
+    def login():
+        session["u"] = "nazil"
+        return {"ok": True}
+
+    @app.route("/me")
+    def me():
+        return {"u": session.get("u")}
+
+    mcp.discover()
+    tools = _tools(mcp)
+    login_name = [n for n in tools if "login" in n][0]
+    assert _call(tools[login_name], body={}) == {"ok": True}
+    assert _call(tools["me"]) == {"u": "nazil"}
+
+
+def test_discover_is_idempotent_no_duplicate_tools():
+    app = Flask(__name__)
+    mcp = FlaskMCP(app, auto_discover=False)
+
+    @app.route("/ping")
+    def ping():
+        return {"ok": True}
+
+    mcp.discover()
+    mcp.discover()
+    mcp.discover()
+    names = list(_tools(mcp).keys())
+    assert names.count("ping") == 1
+
+
+def test_manual_tool_name_sanitized_and_conflict_rejected():
+    app = Flask(__name__)
+    mcp = FlaskMCP(app, auto_discover=False)
+
+    @mcp.tool(name="bad.name")
+    def f():
+        return 1
+
+    names = list(_tools(mcp).keys())
+    assert "bad.name" not in names
+    assert "bad_name" in names
+
+    with pytest.raises(ValueError):
+        @mcp.tool(name="bad.name")
+        def g():
+            return 2
+
+
+def test_query_annotation_is_dict():
+    app = Flask(__name__)
+    mcp = FlaskMCP(app, auto_discover=False)
+
+    @app.route("/s")
+    def s():
+        return {"ok": True}
+
+    mcp.discover()
+    sig = inspect.signature(_fn(_tools(mcp)["s"]))
+    assert sig.parameters["query"].annotation is dict

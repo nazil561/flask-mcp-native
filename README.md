@@ -9,6 +9,8 @@
 
 **Status:** `v0.1.1` — early release. Core is tested. See [Limitations](#limitations-v011) before production use.
 
+> **Security default:** `read_only=True` (only GET routes exposed). For real agent-facing use pass an explicit `include=[...]` allowlist.
+
 ---
 
 ## Why this exists
@@ -90,14 +92,12 @@ def create_item():
 
 ### Controlling exposure (important)
 
-By default, for safety in real apps you should use an allowlist:
+By default the library is **read-only** (`read_only=True`). For real apps you should also use an explicit allowlist:
 
 ```python
-mcp = FlaskMCP(app, include=["hello", "add"])   # only these endpoints
-# or
-mcp = FlaskMCP(app, exclude=["admin_delete"])    # deny specific endpoints
-# or read-only (GET only)
-mcp = FlaskMCP(app, read_only=True)
+mcp = FlaskMCP(app, include=["hello", "add"])            # only these endpoints (recommended)
+mcp = FlaskMCP(app, include=["hello"], read_only=False)  # allow mutating routes too (explicit)
+mcp = FlaskMCP(app, exclude=["admin_delete"])           # deny specific endpoints
 ```
 
 `include` entries may be endpoint names or route rules (e.g. `"/hello/<name>"`).
@@ -117,8 +117,8 @@ mcp = FlaskMCP(app, read_only=True)
 - **stdio transport only.** HTTP/SSE transport is not implemented yet.
 - **No built-in MCP auth layer.** Rely on your Flask `before_request` / auth decorators (they are enforced) and/or run behind a trusted host.
 - **Schema is basic.** Argument types come from URL converters; request/response bodies are not fully JSON-schema-described.
-- **Sync WSGI execution.** Route calls run in a worker thread via the Flask test client.
-- **Exposure is opt-in recommended.** Use `include=`/`read_only=True` for real apps; do not expose destructive routes to agents without confirmation.
+- **Sync WSGI execution.** Route calls run in a worker thread via a persistent Flask test client (cookies/session persist across tool calls).
+- **Exposure: safe-by-default is partial.** Default is `read_only=True` (GET only). You should still use `include=` for real agent-facing apps; do not expose destructive routes without confirmation. Set `read_only=False` only when you intentionally want mutating tools.
 
 ---
 
