@@ -135,15 +135,36 @@ Notes:
 
 ---
 
-## Limitations (v0.1.1)
+## Production checklist
+
+- [ ] Pass an explicit `include=[...]` allowlist (never expose routes blindly).
+- [ ] Keep `read_only=True` unless mutating tools are intentionally needed.
+- [ ] Add `authorize=` for per-call authz; keep Flask auth/`before_request` guards too.
+- [ ] Add `rate_limit_per_minute=` (+ `rate_limit_scope="tool"` when appropriate).
+- [ ] For mutating tools, set `require_mutation_confirmation=True` or a `confirm_mutations=` hook.
+- [ ] Set `max_response_bytes` appropriately for your agent context.
+- [ ] Run behind a trusted MCP host/environment; enforce real auth/rate-limits at infra for networked/multi-worker deployments.
+
+## Migration (0.1.x -> 0.2.x)
+
+```python
+# before (0.1.x): auto-exposed routes by default
+mcp = FlaskMCP(app)
+
+# after (0.2.x): explicit allowlist required
+mcp = FlaskMCP(app, include=["safe_route_1", "safe_route_2"])
+# or, for local/dev only:
+mcp = FlaskMCP(app, expose_all=True)
+```
+
+## Limitations
 
 - **stdio transport only.** HTTP/SSE transport is not implemented yet.
-- **Auth/rate-limit/confirmation hooks (built-in):** use `authorize=`, `rate_limit_per_minute=`, and `confirm_mutations=` for MCP-layer controls. Flask `before_request` / auth decorators still run because routes execute through Flask's stack.
-- **Schema is basic.** Argument types come from URL converters; request/response bodies are not fully JSON-schema-described (but tools accept `body`/`form`/`data`/`headers` where relevant).
-- **Sync WSGI execution.** Route calls run in a worker thread via a persistent Flask test client (cookies/session persist across tool calls). A global per-process lock serializes client calls for safety.
-- **Exposure:** `read_only=True` by default and `include=` (allowlist) is required unless `expose_all=True` is set explicitly. Do not expose destructive routes to agents without confirmation.
-- **Response size:** tool responses are capped (`max_response_bytes`, default 256k) to avoid blowing agent context/memory.
-- **Async Flask views:** supported when Flask async support is installed (`pip install flask-mcp-native[async]` / `flask[async]`).
+- **MCP safeguards are process-local.** `authorize`/rate-limit/confirmation hooks run in the MCP server process; for multi-worker or networked deployments also enforce auth/rate-limits/approval at infrastructure level.
+- **Schema is basic.** Argument types come from URL converters; request/response bodies are not fully JSON-schema-described (tools do accept `body`/`form`/`data`/`headers` where relevant).
+- **Sync WSGI execution model.** Route calls run through a persistent Flask test client; a per-process lock serializes calls for safety (cookies/session persist).
+- **Response size capped.** Tool responses are capped (`max_response_bytes`, default 256k).
+- **Async Flask views:** supported when Flask async support is installed (`pip install "flask-mcp-native[async]"`).
 
 ---
 
