@@ -81,6 +81,7 @@ class FlaskMCP:
         confirm_mutations: Callable[[dict[str, Any]], bool] | None = None,
         require_mutation_confirmation: bool = False,
         rate_limit_scope: str = "global",
+        rate_limiter: Callable[[dict[str, Any]], bool] | None = None,
     ):
         """Expose Flask routes as MCP tools.
 
@@ -93,6 +94,7 @@ class FlaskMCP:
         - authorize(ctx) -> bool: deny tool calls when False/exception.
         - rate_limit_per_minute: simple per-process limit.
         - rate_limit_scope: "global" (default) or "tool" (per-tool limit).
+        - rate_limiter(ctx) -> bool: custom limiter (use for Redis/shared infra). False = block.
         - confirm_mutations(ctx) -> bool: gate mutating HTTP methods.
         - require_mutation_confirmation: if True and no confirm_mutations hook is set,
           mutating methods are denied (safe fail-closed).
@@ -112,6 +114,7 @@ class FlaskMCP:
         self._rate_limit_scope = (rate_limit_scope or "global").lower()
         if self._rate_limit_scope not in {"global", "tool"}:
             raise ValueError("rate_limit_scope must be 'global' or 'tool'")
+        self._rate_limiter = rate_limiter
         self._rate_window_start = time.monotonic()
         self._rate_count = 0
         self._rate_tool_windows: dict[str, tuple[float, int]] = {}
@@ -280,8 +283,15 @@ class FlaskMCP:
                     "has_body": body is not None,
                 }
 
-                # Rate limit (simple per-process per-minute window).
-                if self._rate_limit_per_minute is not None:
+                # Rate limit (simple per-process per-minute window, or custom limiter).
+                if self._rate_limiter is not None:
+                    try:
+                        allowed_rl = bool(self._rate_limiter(ctx))
+                    except Exception as e:
+                        return {"error": True, "status_code": 429, "body": f"Rate limiter error: {e}"}
+                    if not allowed_rl:
+                        return {"error": True, "status_code": 429, "body": "Rate limit exceeded"}
+                elif self._rate_limit_per_minute is not None:
                     limit = max(1, int(self._rate_limit_per_minute))
                     with self._rate_lock:
                         now = time.monotonic()

@@ -7,9 +7,9 @@
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![tests](https://github.com/nazil561/flask-mcp-native/actions/workflows/test.yml/badge.svg)](https://github.com/nazil561/flask-mcp-native/actions/workflows/test.yml)
 
-**Status:** `v0.1.1` — early release. Core is tested. See [Limitations](#limitations-v011) before production use.
+**Status:** `v0.2.x` on `main` — core tested, security-hardened defaults. See [Production checklist](#production-checklist) and [Limitations](#limitations).
 
-> **Security defaults (v0.2 behavior on main):** `read_only=True` (GET only) and `discover()`/`run()` refuses to expose routes unless you pass `include=[...]` (recommended) or `expose_all=True`. This prevents accidental exposure of unintended endpoints.
+> **Security defaults:** `read_only=True` (GET only). `discover()`/`run()` refuses to expose routes unless you pass `include=[...]` (recommended) or `expose_all=True`. This prevents accidental exposure of unintended endpoints.
 
 ---
 
@@ -110,6 +110,7 @@ mcp = FlaskMCP(
     authorize=lambda ctx: ctx["tool"] in {"hello", "add"},   # deny/allow per call
     rate_limit_per_minute=60,                                # per-process throttle
     rate_limit_scope="tool",                                 # "global" (default) or "tool"
+    # rate_limiter=my_redis_limiter,                         # optional shared/distributed limiter hook
     require_mutation_confirmation=True,                      # fail-closed for mutating methods
     confirm_mutations=lambda ctx: my_approval_flow(ctx),     # optional custom confirmation hook
     max_response_bytes=256_000,                              # cap tool output size
@@ -117,9 +118,10 @@ mcp = FlaskMCP(
 ```
 
 Notes:
-- `authorize` / `confirm_mutations` receive a context dict (`tool`, `method`, `endpoint`, `rule`, `path`, `query`, `has_body`).
-- For mutating routes, tool calls accept `body=`, `form=`, `data=`, and `headers=`.
-- Safeguards are **process-local** (good for a single MCP server process). For multi-worker/networked deployments, enforce auth/rate-limits at the infrastructure layer too.
+- `authorize` / `confirm_mutations` / `rate_limiter` receive a context dict (`tool`, `method`, `endpoint`, `rule`, `path`, `query`, `has_body`).
+- `rate_limiter(ctx)` lets you plug in shared infra (Redis/etc.); return `False` to block.
+- For mutating routes, tool calls accept `body=`, `form=`, `data=`, and `headers=` (headers also work on GET).
+- Safeguards are **process-local by default** (good for a single MCP server process). For multi-worker/networked deployments, use `rate_limiter`/infra-level auth and rate limits too.
 
 `include` entries may be endpoint names or route rules (e.g. `"/hello/<name>"`).
 

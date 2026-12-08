@@ -456,3 +456,16 @@ def test_require_mutation_confirmation_fail_closed():
     assert res["error"] is True
     assert res["status_code"] == 400
     assert "confirmation" in str(res["body"]).lower()
+
+def test_custom_rate_limiter_blocks():
+    app = Flask(__name__)
+    mcp = FlaskMCP(app, auto_discover=False, expose_all=True, rate_limiter=lambda ctx: False)
+
+    @app.route("/ping")
+    def ping():
+        return {"ok": True}
+
+    mcp.discover()
+    res = _call(_tools(mcp)["ping"])
+    assert res["error"] is True
+    assert res["status_code"] == 429
