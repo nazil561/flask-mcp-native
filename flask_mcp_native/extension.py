@@ -5,7 +5,8 @@ import inspect
 import json as _json
 import re
 import threading
-from typing import Any
+import time
+from typing import Any, Callable
 from urllib.parse import quote
 
 from flask import Flask
@@ -75,6 +76,9 @@ class FlaskMCP:
         read_only: bool = True,
         max_response_bytes: int = 256_000,
         expose_all: bool = False,
+        authorize: Callable[[dict[str, Any]], bool] | None = None,
+        rate_limit_per_minute: int | None = None,
+        confirm_mutations: Callable[[dict[str, Any]], bool] | None = None,
     ):
         """Expose Flask routes as MCP tools.
 
@@ -82,6 +86,11 @@ class FlaskMCP:
         pass an explicit include= allowlist. If include is omitted, all routes
         (subject to read_only/exclude) are exposed only when expose_all=True;
         otherwise discover() raises to prevent accidental exposure.
+
+        Optional safeguards:
+        - authorize(ctx) -> bool: deny tool calls when False/exception.
+        - rate_limit_per_minute: simple global per-process limit.
+        - confirm_mutations(ctx) -> bool: gate mutating HTTP methods.
         """
         self.app: Flask | None = None
         self.mcp = FastMCP(name or "flask-mcp-native")
@@ -91,6 +100,12 @@ class FlaskMCP:
         self._read_only = read_only
         self._max_response_bytes = max(1024, int(max_response_bytes))
         self._expose_all = expose_all
+        self._authorize = authorize
+        self._confirm_mutations = confirm_mutations
+        self._rate_limit_per_minute = rate_limit_per_minute
+        self._rate_window_start = time.monotonic()
+        self._rate_count = 0
+        self._rate_lock = threading.Lock()
         self._discovered = False
         self._registered_names: set[str] = set()
         self._registered_keys: set[tuple[str, str, str]] = set()
@@ -164,7 +179,7 @@ class FlaskMCP:
         app = self.app
         rule_str: str = rule.rule
         arg_names = list(rule.arguments)
-        needs_body = method in ("POST", "PUT", "PATCH")
+        needs_body = method in ("POST", "PUT", "PATCH", "DELETE")
 
         key = (rule.endpoint, method.upper(), rule_str)
         if key in self._registered_keys:
@@ -209,26 +224,111 @@ class FlaskMCP:
                     default=None,
                 )
             )
+            params.append(
+                inspect.Parameter(
+                    "form",
+                    inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                    annotation=dict,
+                    default=None,
+                )
+            )
+            params.append(
+                inspect.Parameter(
+                    "data",
+                    inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                    annotation=Any,
+                    default=None,
+                )
+            )
+        params.append(
+            inspect.Parameter(
+                "headers",
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                annotation=dict,
+                default=None,
+            )
+        )
 
-        def _make_call(m: str):
+        def _make_call(m: str, tool_name_for_ctx: str):
             def run(
                 path_kwargs: dict[str, Any],
                 query: dict[str, Any] | None,
                 body: Any,
+                form: dict[str, Any] | None = None,
+                headers: dict[str, str] | None = None,
+                data: Any = None,
             ) -> Any:
                 path = _build_path(rule_str, path_kwargs) if arg_names else rule_str
                 qs = query or {}
-                # pass json only when a body was actually provided; avoids 415 on empty body
+                ctx = {
+                    "tool": tool_name_for_ctx,
+                    "method": m,
+                    "endpoint": rule.endpoint,
+                    "rule": rule_str,
+                    "path": path,
+                    "query": qs,
+                    "has_body": body is not None,
+                }
+
+                # Rate limit (simple global per-minute window).
+                if self._rate_limit_per_minute is not None:
+                    limit = max(1, int(self._rate_limit_per_minute))
+                    with self._rate_lock:
+                        now = time.monotonic()
+                        if now - self._rate_window_start >= 60:
+                            self._rate_window_start = now
+                            self._rate_count = 0
+                        self._rate_count += 1
+                        if self._rate_count > limit:
+                            return {"error": True, "status_code": 429, "body": "Rate limit exceeded"}
+
+                # Authorization hook.
+                if self._authorize is not None:
+                    try:
+                        allowed = bool(self._authorize(ctx))
+                    except Exception as e:
+                        return {"error": True, "status_code": 403, "body": f"Authorization error: {e}"}
+                    if not allowed:
+                        return {"error": True, "status_code": 403, "body": "Not authorized"}
+
+                # Confirmation gate for mutating methods.
+                if m in ("POST", "PUT", "PATCH", "DELETE") and self._confirm_mutations is not None:
+                    try:
+                        ok = bool(self._confirm_mutations(ctx))
+                    except Exception as e:
+                        return {"error": True, "status_code": 400, "body": f"Confirmation error: {e}"}
+                    if not ok:
+                        return {"error": True, "status_code": 400, "body": "Mutation not confirmed"}
+
                 req_kwargs: dict[str, Any] = {"method": m, "query_string": qs}
                 if body is not None:
                     req_kwargs["json"] = body
+                if form is not None:
+                    req_kwargs["data"] = form
+                if data is not None:
+                    # explicit raw data overrides form
+                    req_kwargs["data"] = data
+                if headers is not None:
+                    req_kwargs["headers"] = headers
                 client = self._client or app.test_client()
-                with self._client_lock:
-                    resp = client.open(path, **req_kwargs)
-                    raw = resp.get_data()
-                    status_code = resp.status_code
-                    mimetype = resp.mimetype
-                    content_type = resp.content_type or ""
+                try:
+                    with self._client_lock:
+                        resp = client.open(path, **req_kwargs)
+                        raw = resp.get_data()
+                        status_code = resp.status_code
+                        mimetype = resp.mimetype
+                        content_type = resp.content_type or ""
+                except RuntimeError as e:
+                    msg = str(e)
+                    if "async" in msg.lower():
+                        return {
+                            "error": True,
+                            "status_code": 500,
+                            "body": "Async Flask view requires Flask async support. Install with: pip install flask[async] (provides asgiref). Original: " + msg,
+                        }
+                    return {"error": True, "status_code": 500, "body": msg}
+                except Exception as e:
+                    return {"error": True, "status_code": 500, "body": f"Tool execution error: {e}"}
 
                 # Cap response size to protect agent context/memory.
                 truncated = False
@@ -271,13 +371,16 @@ class FlaskMCP:
 
             return run
 
-        runner = _make_call(method)
+        runner = _make_call(method, tool_name)
 
         async def _tool(**kwargs: Any) -> Any:
             path_kwargs = {k: kwargs[k] for k in arg_names if k in kwargs}
             query = kwargs.get("query")
             body = kwargs.get("body") if needs_body else None
-            return await asyncio.to_thread(runner, path_kwargs, query, body)
+            form = kwargs.get("form") if needs_body else None
+            data = kwargs.get("data") if needs_body else None
+            headers = kwargs.get("headers")
+            return await asyncio.to_thread(runner, path_kwargs, query, body, form, headers, data)
 
         _tool.__signature__ = inspect.Signature(params)  # type: ignore[attr-defined]
         _tool.__name__ = _sanitize_name(rule.endpoint)

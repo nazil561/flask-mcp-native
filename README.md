@@ -101,6 +101,21 @@ mcp = FlaskMCP(app, expose_all=True)                                  # expose a
 mcp = FlaskMCP(app, expose_all=True, read_only=False)                 # expose everything (dangerous; avoid for agents)
 ```
 
+### MCP-layer safeguards (optional but recommended)
+
+```python
+mcp = FlaskMCP(
+    app,
+    include=["hello", "add"],
+    authorize=lambda ctx: ctx["tool"] in {"hello", "add"},   # deny/allow per call
+    rate_limit_per_minute=60,                                # basic global throttle
+    confirm_mutations=lambda ctx: False,                     # require explicit confirmation gate
+    max_response_bytes=256_000,                              # cap tool output size
+)
+```
+
+For mutating routes that need form data or custom headers, tool calls accept `body=`, `form=`, `data=`, and `headers=`.
+
 `include` entries may be endpoint names or route rules (e.g. `"/hello/<name>"`).
 
 `include` entries may be endpoint names or route rules (e.g. `"/hello/<name>"`).
@@ -118,11 +133,12 @@ mcp = FlaskMCP(app, expose_all=True, read_only=False)                 # expose e
 ## Limitations (v0.1.1)
 
 - **stdio transport only.** HTTP/SSE transport is not implemented yet.
-- **No built-in MCP auth layer.** Rely on your Flask `before_request` / auth decorators (they are enforced) and/or run behind a trusted host.
-- **Schema is basic.** Argument types come from URL converters; request/response bodies are not fully JSON-schema-described.
-- **Sync WSGI execution.** Route calls run in a worker thread via a persistent Flask test client (cookies/session persist across tool calls).
+- **Auth/rate-limit/confirmation hooks (built-in):** use `authorize=`, `rate_limit_per_minute=`, and `confirm_mutations=` for MCP-layer controls. Flask `before_request` / auth decorators still run because routes execute through Flask's stack.
+- **Schema is basic.** Argument types come from URL converters; request/response bodies are not fully JSON-schema-described (but tools accept `body`/`form`/`data`/`headers` where relevant).
+- **Sync WSGI execution.** Route calls run in a worker thread via a persistent Flask test client (cookies/session persist across tool calls). A global per-process lock serializes client calls for safety.
 - **Exposure:** `read_only=True` by default and `include=` (allowlist) is required unless `expose_all=True` is set explicitly. Do not expose destructive routes to agents without confirmation.
 - **Response size:** tool responses are capped (`max_response_bytes`, default 256k) to avoid blowing agent context/memory.
+- **Async Flask views:** supported when Flask async support is installed (`pip install flask-mcp-native[async]` / `flask[async]`).
 
 ---
 

@@ -1,3 +1,14 @@
+## 0.2.1 - 2026-06-08
+
+### Added
+- MCP-layer safeguards: `authorize(ctx)`, `rate_limit_per_minute`, `confirm_mutations(ctx)`.
+- Tool-call support for `form`, `data`, and `headers` (in addition to `body`/`query`).
+- `flask-mcp-native[async]` extra (asgiref) and clearer async-view runtime error.
+
+### Fixed
+- DELETE routes can carry body/form/data like other mutating methods.
+- Tool execution errors are returned as structured tool errors instead of crashing.
+
 ## 0.2.0 - 2026-06-08
 
 ### Security / breaking

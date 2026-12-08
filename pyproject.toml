@@ -1,6 +1,6 @@
 [project]
 name = "flask-mcp-native"
-version = "0.2.0"
+version = "0.2.1"
 description = "Expose Flask routes as MCP tools with one line."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -22,7 +22,8 @@ classifiers = [
 dependencies = ["flask>=3.0", "mcp>=1.0,<3.0"]
 
 [project.optional-dependencies]
-dev = ["pytest>=8.0"]
+dev = ["pytest>=8.0", "asgiref>=3.0"]
+async = ["asgiref>=3.0"]
 
 [project.urls]
 Homepage = "https://github.com/nazil561/flask-mcp-native"

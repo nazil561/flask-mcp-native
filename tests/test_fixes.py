@@ -2,7 +2,7 @@ import asyncio
 import inspect
 
 import pytest
-from flask import Flask, abort, request, session
+from flask import Flask, abort, jsonify, request, session
 
 from flask_mcp_native import FlaskMCP
 
@@ -348,3 +348,76 @@ def test_response_truncation():
     assert isinstance(res, dict)
     assert res.get("truncated") is True
     assert res.get("status_code") == 200
+
+def test_authorize_hook_denies_call():
+    app = Flask(__name__)
+    mcp = FlaskMCP(app, auto_discover=False, expose_all=True, authorize=lambda ctx: False)
+
+    @app.route("/secret")
+    def secret():
+        return {"secret": "x"}
+
+    mcp.discover()
+    res = _call(_tools(mcp)["secret"])
+    assert res["error"] is True
+    assert res["status_code"] == 403
+
+
+def test_rate_limit_blocks_excess_calls():
+    app = Flask(__name__)
+    mcp = FlaskMCP(app, auto_discover=False, expose_all=True, rate_limit_per_minute=2)
+
+    @app.route("/ping")
+    def ping():
+        return {"ok": True}
+
+    mcp.discover()
+    tool = _tools(mcp)["ping"]
+    assert _call(tool) == {"ok": True}
+    assert _call(tool) == {"ok": True}
+    res = _call(tool)
+    assert res["error"] is True
+    assert res["status_code"] == 429
+
+
+def test_confirm_mutations_blocks_mutating_method():
+    app = Flask(__name__)
+    mcp = FlaskMCP(app, auto_discover=False, expose_all=True, read_only=False, confirm_mutations=lambda ctx: False)
+
+    @app.route("/do", methods=["POST"])
+    def do():
+        return {"ok": True}
+
+    mcp.discover()
+    name = [n for n in _tools(mcp) if "do" in n][0]
+    res = _call(_tools(mcp)[name], body={})
+    assert res["error"] is True
+    assert res["status_code"] == 400
+
+
+def test_confirm_mutations_allows_when_confirmed():
+    app = Flask(__name__)
+    mcp = FlaskMCP(app, auto_discover=False, expose_all=True, read_only=False, confirm_mutations=lambda ctx: True)
+
+    @app.route("/do", methods=["POST"])
+    def do():
+        return {"ok": True}
+
+    mcp.discover()
+    name = [n for n in _tools(mcp) if "do" in n][0]
+    res = _call(_tools(mcp)[name], body={})
+    assert res == {"ok": True}
+
+
+def test_form_and_headers_supported():
+    app = Flask(__name__)
+    mcp = FlaskMCP(app, auto_discover=False, expose_all=True, read_only=False)
+
+    @app.route("/submit", methods=["POST"])
+    def submit():
+        return {"name": request.form.get("name"), "ua": request.headers.get("X-Test")}
+
+    mcp.discover()
+    name = [n for n in _tools(mcp) if "submit" in n][0]
+    res = _call(_tools(mcp)[name], form={"name": "nazil"}, headers={"X-Test": "1"})
+    assert res == {"name": "nazil", "ua": "1"}
