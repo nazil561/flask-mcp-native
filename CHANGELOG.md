@@ -2,13 +2,26 @@
 
 All notable changes to this project are documented in this file.
 
-## 0.2.3 - 2026-06-08
+## 0.2.4 - 2026-12-14
+
+### Fixed
+- Corrected the MCP compatibility floor to `mcp>=1.22,<3.0`; older MCP releases either lack the FastMCP API or break against current Pydantic.
+- Added a CI matrix across MCP `1.22`, `1.26`, `2.0`, and `2.3`.
+- Manual-only `FlaskMCP(app)` setups no longer fail discovery when only `@mcp.tool` functions are registered.
+- `init_app()` now removes route-derived tools from the previous app before rediscovery, preventing stale names and docstrings.
+- Safeguard hooks now receive `body`, `form`, `data`, and `headers` in their context for payload-aware authorization.
+
+### Changed
+- Version is now sourced from `flask_mcp_native/__init__.py` by Hatch instead of being duplicated in `pyproject.toml`.
+- Excluded development scripts from source distributions.
+
+## 0.2.3 - 2026-12-08
 
 ### Fixed
 - MCP SDK 2.x compatibility (`FastMCP` renamed to `MCPServer`) while keeping 1.x support.
 - CI/test compatibility across supported MCP versions.
 
-## 0.2.2 - 2026-06-08
+## 0.2.2 - 2026-12-08
 
 ### Added
 - `rate_limit_scope` ("global" or "tool") for per-tool throttling.
@@ -17,7 +30,7 @@ All notable changes to this project are documented in this file.
 ### Docs
 - Clarified safeguard context fields and process-local limits in README.
 
-## 0.2.1 - 2026-06-08
+## 0.2.1 - 2026-12-08
 
 ### Added
 - MCP-layer safeguards: `authorize(ctx)`, `rate_limit_per_minute`, `confirm_mutations(ctx)`.
@@ -28,7 +41,7 @@ All notable changes to this project are documented in this file.
 - DELETE routes can carry body/form/data like other mutating methods.
 - Tool execution errors are returned as structured tool errors instead of crashing.
 
-## 0.2.0 - 2026-06-08
+## 0.2.0 - 2026-12-08
 
 ### Security / breaking
 - `discover()`/`run()` now refuses to expose routes unless `include=[...]` is provided or `expose_all=True` is set explicitly (deny-by-default exposure).
