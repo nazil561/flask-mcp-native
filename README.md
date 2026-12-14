@@ -45,7 +45,7 @@ from flask import Flask
 from flask_mcp_native import FlaskMCP
 
 app = Flask(__name__)
-mcp = FlaskMCP(app, name="my-api", include=["hello", "add"])  # explicit allowlist (recommended)
+mcp = FlaskMCP(app, name="my-api", include=["hello", "add"], read_only=False)  # allowlist; POST needs read_only=False
 
 @app.route("/hello/<name>")
 def hello(name: str):
@@ -122,8 +122,6 @@ Notes:
 - `rate_limiter(ctx)` lets you plug in shared infra (Redis/etc.); return `False` to block.
 - For mutating routes, tool calls accept `body=`, `form=`, `data=`, and `headers=` (headers also work on GET).
 - Safeguards are **process-local by default** (good for a single MCP server process). For multi-worker/networked deployments, use `rate_limiter`/infra-level auth and rate limits too.
-
-`include` entries may be endpoint names or route rules (e.g. `"/hello/<name>"`).
 
 `include` entries may be endpoint names or route rules (e.g. `"/hello/<name>"`).
 

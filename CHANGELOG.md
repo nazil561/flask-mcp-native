@@ -1,3 +1,7 @@
+# Changelog
+
+All notable changes to this project are documented in this file.
+
 ## 0.2.3 - 2026-06-08
 
 ### Fixed
@@ -39,8 +43,6 @@
 - Query params supported; body only sent when provided (avoids 415 on empty POST).
 - Tool name sanitization and collision checks for manual `@mcp.tool(...)`.
 - Path params URL-quoted safely when building request paths.
-
-# Changelog
 
 ## [0.1.0] - 2026-12-01
 - Initial release.

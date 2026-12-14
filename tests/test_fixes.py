@@ -469,3 +469,39 @@ def test_custom_rate_limiter_blocks():
     res = _call(_tools(mcp)["ping"])
     assert res["error"] is True
     assert res["status_code"] == 429
+
+
+def test_include_mutating_route_needs_read_only_false():
+    app = Flask(__name__)
+    mcp = FlaskMCP(app, auto_discover=False, include=["do"], expose_all=True)
+
+    @app.route("/do", methods=["POST"])
+    def do():
+        return {"ok": True}
+
+    mcp.discover()
+    assert not any("do" in n for n in _tools(mcp))
+
+    app2 = Flask(__name__)
+    mcp2 = FlaskMCP(app2, auto_discover=False, include=["do"], read_only=False)
+
+    @app2.route("/do", methods=["POST"], endpoint="do")
+    def do2():
+        return {"ok": True}
+
+    mcp2.discover()
+    assert any("do" in n for n in _tools(mcp2))
+
+
+def test_raw_data_argument_supported():
+    app = Flask(__name__)
+    mcp = FlaskMCP(app, auto_discover=False, expose_all=True, read_only=False)
+
+    @app.route("/raw", methods=["POST"])
+    def raw():
+        return {"body": request.get_data(as_text=True)}
+
+    mcp.discover()
+    name = [n for n in _tools(mcp) if "raw" in n][0]
+    res = _call(_tools(mcp)[name], data="hello=world")
+    assert res == {"body": "hello=world"}
