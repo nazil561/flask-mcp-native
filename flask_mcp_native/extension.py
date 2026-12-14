@@ -127,6 +127,7 @@ class FlaskMCP:
         self._rate_lock = threading.Lock()
         self._discovered = False
         self._registered_names: set[str] = set()
+        self._route_tool_names: set[str] = set()
         self._registered_keys: set[tuple[str, str, str]] = set()
         self._client: Any = None
         self._client_lock = threading.Lock()
@@ -145,12 +146,33 @@ class FlaskMCP:
         self.app = app
         if auto_discover is not None:
             self._auto_discover = auto_discover
+        self._clear_route_tools()
         self._discovered = False
         # persistent test client preserves cookies/session across tool calls
         self._client = app.test_client()
         if not hasattr(app, "extensions"):
             app.extensions = {}
         app.extensions["flask_mcp_native"] = self
+
+    def _clear_route_tools(self) -> None:
+        """Remove route-derived tools; keep tools registered manually via @mcp.tool."""
+        if not self._route_tool_names:
+            self._registered_keys.clear()
+            return
+        tm = self._tool_manager
+        tools = getattr(tm, "_tools", None) if tm is not None else None
+        remove_tool = getattr(tm, "remove_tool", None) if tm is not None else None
+        for tool_name in list(self._route_tool_names):
+            if isinstance(tools, dict):
+                tools.pop(tool_name, None)
+            elif callable(remove_tool):
+                try:
+                    remove_tool(tool_name)
+                except Exception:
+                    pass
+            self._registered_names.discard(tool_name)
+        self._route_tool_names.clear()
+        self._registered_keys.clear()
 
     def discover(self) -> None:
         """(Re)discover routes and register tools. Idempotent/safe to call repeatedly."""
@@ -177,12 +199,15 @@ class FlaskMCP:
     def _discover_routes(self) -> None:
         if self.app is None:
             raise RuntimeError("FlaskMCP.init_app(app) must be called before discover()/run()")
+        rules = [rule for rule in self.app.url_map.iter_rules() if rule.endpoint != "static"]
+        if not rules:
+            return
         if self._include is None and not self._expose_all:
             raise ValueError(
                 "Refusing to auto-expose routes without an allowlist. "
                 "Pass include=[...] (recommended) or expose_all=True to expose routes intentionally."
             )
-        for rule in self.app.url_map.iter_rules():
+        for rule in rules:
             if not self._route_allowed(rule):
                 continue
             view = self.app.view_functions.get(rule.endpoint)
@@ -291,6 +316,10 @@ class FlaskMCP:
                     "path": path,
                     "query": qs,
                     "has_body": body is not None,
+                    "body": body,
+                    "form": form,
+                    "data": data,
+                    "headers": headers,
                 }
 
                 # Rate limit (simple per-process per-minute window, or custom limiter).
@@ -345,10 +374,9 @@ class FlaskMCP:
                 req_kwargs: dict[str, Any] = {"method": m, "query_string": qs}
                 if body is not None:
                     req_kwargs["json"] = body
-                if form is not None:
+                elif form is not None:
                     req_kwargs["data"] = form
-                if data is not None:
-                    # explicit raw data overrides form
+                elif data is not None:
                     req_kwargs["data"] = data
                 if headers is not None:
                     req_kwargs["headers"] = headers
@@ -432,6 +460,7 @@ class FlaskMCP:
         # Register; FastMCP forbids duplicate names. We made name unique above.
         self.mcp.add_tool(_tool, name=tool_name, description=description)
         self._registered_names.add(tool_name)
+        self._route_tool_names.add(tool_name)
         self._registered_keys.add(key)
 
     def tool(self, fn: Any = None, *, name: str | None = None, description: str | None = None):

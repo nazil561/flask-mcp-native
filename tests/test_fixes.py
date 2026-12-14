@@ -505,3 +505,98 @@ def test_raw_data_argument_supported():
     name = [n for n in _tools(mcp) if "raw" in n][0]
     res = _call(_tools(mcp)[name], data="hello=world")
     assert res == {"body": "hello=world"}
+
+
+def test_manual_only_default_discovery_does_not_require_allowlist():
+    app = Flask(__name__)
+    mcp = FlaskMCP(app)
+
+    @mcp.tool
+    def local():
+        return 1
+
+    mcp._ensure_discovered()
+    assert "local" in _tools(mcp)
+
+
+def test_init_app_rebind_refreshes_route_tool_metadata():
+    app1 = Flask("one")
+    app2 = Flask("two")
+    mcp = FlaskMCP(app1, auto_discover=False, expose_all=True)
+
+    @app1.route("/ping", endpoint="ping")
+    def ping1():
+        """APP1 ping."""
+        return {"from": "app1"}
+
+    mcp.discover()
+    mcp.init_app(app2)
+
+    @app2.route("/ping", endpoint="ping")
+    def ping2():
+        """APP2 ping."""
+        return {"from": "app2"}
+
+    mcp.discover()
+    tools = _tools(mcp)
+    assert "ping" in tools
+    assert _call(tools["ping"]) == {"from": "app2"}
+    description = getattr(tools["ping"], "description", "") or ""
+    assert "APP1" not in description
+    assert "APP2" in description
+
+
+def test_init_app_preserves_manual_tools():
+    app1 = Flask("one")
+    app2 = Flask("two")
+    mcp = FlaskMCP(app1, auto_discover=False, expose_all=True)
+
+    @mcp.tool
+    def local():
+        return 7
+
+    @app1.route("/ping")
+    def ping():
+        return {"from": "app1"}
+
+    mcp.discover()
+    mcp.init_app(app2)
+    assert "local" in _tools(mcp)
+    assert "ping" not in _tools(mcp)
+
+
+def test_hook_context_includes_payload():
+    seen = {}
+
+    def authorize(ctx):
+        seen.update(ctx)
+        return True
+
+    app = Flask(__name__)
+    mcp = FlaskMCP(
+        app,
+        auto_discover=False,
+        expose_all=True,
+        read_only=False,
+        authorize=authorize,
+    )
+
+    @app.route("/submit", methods=["POST"])
+    def submit():
+        return {"ok": True}
+
+    mcp.discover()
+    name = [n for n in _tools(mcp) if "submit" in n][0]
+    res = _call(
+        _tools(mcp)[name],
+        body={"a": 1},
+        form={"b": 2},
+        data="raw",
+        headers={"X-Test": "3"},
+    )
+    assert res == {"ok": True}
+    assert seen["body"] == {"a": 1}
+    assert seen["form"] == {"b": 2}
+    assert seen["data"] == "raw"
+    assert seen["headers"] == {"X-Test": "3"}
+    assert seen["has_body"] is True
