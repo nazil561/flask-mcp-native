@@ -118,9 +118,9 @@ mcp = FlaskMCP(
 ```
 
 Notes:
-- `authorize` / `confirm_mutations` / `rate_limiter` receive a context dict (`tool`, `method`, `endpoint`, `rule`, `path`, `query`, `has_body`).
+- `authorize` / `confirm_mutations` / `rate_limiter` receive a context dict (`tool`, `method`, `endpoint`, `rule`, `path`, `query`, `has_body`, `body`, `form`, `data`, `headers`). Payload fields are `None` when not supplied.
 - `rate_limiter(ctx)` lets you plug in shared infra (Redis/etc.); return `False` to block.
-- For mutating routes, tool calls accept `body=`, `form=`, `data=`, and `headers=` (headers also work on GET).
+- For mutating routes, tool calls accept `body=`, `form=`, `data=`, and `headers=` (headers also work on GET). Only one payload is sent: `body` wins as JSON, otherwise `form` wins, otherwise `data`. The hook context still exposes all values you passed.
 - Safeguards are **process-local by default** (good for a single MCP server process). For multi-worker/networked deployments, use `rate_limiter`/infra-level auth and rate limits too.
 
 `include` entries may be endpoint names or route rules (e.g. `"/hello/<name>"`).
@@ -129,7 +129,7 @@ Notes:
 
 ## How it works
 
-- Discovers Flask routes from `app.url_map` and registers them as MCP tools (FastMCP).
+- Discovers Flask routes from `app.url_map` and registers them as MCP tools (FastMCP on MCP 1.x, MCPServer on 2.x).
 - Invokes routes through Flask's `test_client()` so the normal Flask stack runs: `before_request`, auth, error handlers, status codes, and JSON parsing.
 - Tool names are sanitized (`[a-zA-Z0-9_-]`); multi-method routes get per-method tools.
 
@@ -159,7 +159,7 @@ mcp = FlaskMCP(app, expose_all=True)
 
 ## Limitations
 
-- **stdio transport only.** HTTP/SSE transport is not implemented yet.
+- **stdio is the default and tested transport.** `run()` forwards extra kwargs to the MCP SDK; newer SDKs expose `streamable-http`, but HTTP deployment is not covered by this project's tests and needs host-level auth/network controls.
 - **MCP safeguards are process-local.** `authorize`/rate-limit/confirmation hooks run in the MCP server process; for multi-worker or networked deployments also enforce auth/rate-limits/approval at infrastructure level.
 - **Schema is basic.** Argument types come from URL converters; request/response bodies are not fully JSON-schema-described (tools do accept `body`/`form`/`data`/`headers` where relevant).
 - **Sync WSGI execution model.** Route calls run through a persistent Flask test client; a per-process lock serializes calls for safety (cookies/session persist).
