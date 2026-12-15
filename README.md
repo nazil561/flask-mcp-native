@@ -1,6 +1,8 @@
-﻿# flask-mcp-native
+﻿<p align="center">
+  <img src="docs/logo.svg" alt="flask-mcp-native" width="720" />
+</p>
 
-> Expose Flask routes as MCP tools with minimal glue code.
+<p align="center">Expose Flask routes as MCP tools with minimal glue code.</p>
 
 [![PyPI version](https://img.shields.io/pypi/v/flask-mcp-native.svg)](https://pypi.org/project/flask-mcp-native/)
 [![Python versions](https://img.shields.io/pypi/pyversions/flask-mcp-native.svg)](https://pypi.org/project/flask-mcp-native/)
