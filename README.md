@@ -1,32 +1,41 @@
 ﻿# flask-mcp-native
 
-> Expose a Flask application as an MCP server with one line of code.
+> Expose Flask routes as MCP tools with minimal glue code.
 
 [![PyPI version](https://img.shields.io/pypi/v/flask-mcp-native.svg)](https://pypi.org/project/flask-mcp-native/)
 [![Python versions](https://img.shields.io/pypi/pyversions/flask-mcp-native.svg)](https://pypi.org/project/flask-mcp-native/)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![tests](https://github.com/nazil561/flask-mcp-native/actions/workflows/test.yml/badge.svg)](https://github.com/nazil561/flask-mcp-native/actions/workflows/test.yml)
 
-**Status:** `v0.2.x` on `main` — core tested, security-hardened defaults. See [Production checklist](#production-checklist) and [Limitations](#limitations).
+`flask-mcp-native` discovers Flask routes and registers them as MCP tools. Tool calls execute through Flask's normal request stack (`test_client()`), so routing, request parsing, auth hooks, and error handlers behave like normal Flask requests.
 
-> **Security defaults:** `read_only=True` (GET only). `discover()`/`run()` refuses to expose routes unless you pass `include=[...]` (recommended) or `expose_all=True`. This prevents accidental exposure of unintended endpoints.
+**Current line:** `0.2.x` (package `0.2.4`, `main`). Core behavior is covered by tests locally; MCP exposure is security-sensitive—use the safeguards below.
 
 ---
 
-## Why this exists
+## What it does
 
-The [Model Context Protocol](https://modelcontextprotocol.io) (MCP) lets AI agents call your application's functions as tools. FastAPI got its integration first — [`fastapi-mcp`](https://github.com/tadata-org/fastapi_mcp) has 11k+ stars. Flask did not.
+- **Route auto-discovery** from `app.url_map` (skips `static`).
+- **Typed URL args** from Flask converters (`int`, `float`, `path`, `string`, `uuid`).
+- **Typed query/body hints (best-effort)** from view function annotations (e.g. `limit: int = 5`, `body: Item`).
+- **Manual tools** with `@mcp.tool` for non-route functions.
+- **Tool manifest/introspection** with `mcp.list_tools()` and `mcp.describe()`.
+- **stdio transport** via `mcp.run()`.
+- **Safety controls**: deny-by-default discovery, read-only default, allow/exclude lists, per-call auth hook, rate limiting, mutation confirmation, response size cap.
+- **MCP SDK compatibility**: MCP 1.x (`FastMCP`) and 2.x (`MCPServer`) in the supported dependency range (`mcp>=1.22,<3.0`).
 
-| Feature | `fastapi-mcp` (FastAPI) | `flask-mcp-native` (Flask) |
-| :--- | :--- | :--- |
-| Route auto-discovery | ✅ | ✅ |
-| Typed tool arguments | ✅ | ✅ (from URL converters) |
-| stdio transport | ✅ | ✅ |
-| HTTP/SSE transport | ✅ | roadmap |
-| Auth | ✅ | bring your own (Flask hooks run) |
-| Framework | FastAPI (ASGI) | Flask (WSGI) |
+---
 
-The alternative was: migrate to FastAPI, or hand-write an MCP server duplicating every route. This is the third option — keep Flask, get MCP.
+## Security defaults (read first)
+
+MCP tools are executable capabilities. Defaults are intentionally restrictive:
+
+- `read_only=True` by default (only `GET` routes exposed).
+- `discover()` / `run()` refuses to auto-expose routes unless you pass `include=[...]` (recommended) or `expose_all=True`.
+- `include=[]` means expose nothing (explicit empty allowlist).
+- Tool responses are capped (`max_response_bytes`, default `256000`).
+
+Do **not** expose write/admin routes to untrusted agents.
 
 ---
 
@@ -34,6 +43,12 @@ The alternative was: migrate to FastAPI, or hand-write an MCP server duplicating
 
 ```bash
 pip install flask-mcp-native
+```
+
+Optional async Flask view support:
+
+```bash
+pip install "flask-mcp-native[async]"
 ```
 
 ---
@@ -45,31 +60,64 @@ from flask import Flask
 from flask_mcp_native import FlaskMCP
 
 app = Flask(__name__)
-mcp = FlaskMCP(app, name="my-api", include=["hello", "add"], read_only=False)  # allowlist; POST needs read_only=False
+mcp = FlaskMCP(
+    app,
+    name="my-api",
+    include=["hello", "add"],  # explicit allowlist (recommended)
+)
 
-@app.route("/hello/<name>")
+@app.get("/hello/<name>")
 def hello(name: str):
     """Say hello to someone."""
     return {"message": f"Hello, {name}!"}
 
-@app.route("/add/<int:a>/<int:b>")
+@app.get("/add/<int:a>/<int:b>")
 def add(a: int, b: int):
     """Add two numbers."""
     return {"result": a + b}
 
 if __name__ == "__main__":
-    mcp.run()  # stdio transport
+    mcp.run()  # stdio
 ```
 
-Run it:
+Run:
 
 ```bash
 python app.py
 ```
 
-Each route becomes an MCP tool. URL converters (`int`, `float`, `path`, `string`, `uuid`) are mapped to typed tool arguments.
+Each allowed route becomes an MCP tool. URL parameters are passed as typed tool arguments.
 
-### Manual tool registration
+---
+
+## Exposure control
+
+Discovery is deny-by-default.
+
+```python
+# Recommended: explicit allowlist (GET-only by default)
+mcp = FlaskMCP(app, include=["hello", "add"])
+
+# Allow mutating routes too (explicit)
+mcp = FlaskMCP(app, include=["hello", "create_item"], read_only=False)
+
+# Expose all GET routes (trusted/local dev only)
+mcp = FlaskMCP(app, expose_all=True)
+
+# Expose everything (dangerous; avoid for agents)
+mcp = FlaskMCP(app, expose_all=True, read_only=False)
+
+# Expose nothing (explicit)
+mcp = FlaskMCP(app, include=[])
+```
+
+`include` / `exclude` entries can be endpoint names or route rules (for example `"/hello/<name>"`).
+
+---
+
+## Manual tools
+
+Use `@mcp.tool` for functions that are not Flask routes:
 
 ```python
 @mcp.tool
@@ -78,93 +126,161 @@ def multiply(x: int, y: int) -> int:
     return x * y
 ```
 
-### POST / query params
+Manual tools are preserved when `init_app(...)` rebinds the app; route-derived tools are refreshed.
 
-- `POST`/`PUT`/`PATCH` routes accept a `body` argument (JSON).
-- All routes accept an optional `query` dict for query-string parameters.
+---
+
+## Request inputs (query/body/form/data/headers)
+
+Tool calls support these optional arguments when relevant:
+
+- `query` (`dict`): query-string parameters
+- `body` (JSON-serializable): JSON body
+- `form` (`dict`): form payload
+- `data` (any): raw data payload
+- `headers` (`dict`): request headers
+
+For mutating requests, payload precedence is: `body` (JSON) > `form` > `data`.
 
 ```python
-@app.route("/items", methods=["POST"])
+from flask import Flask, request
+from flask_mcp_native import FlaskMCP
+
+app = Flask(__name__)
+mcp = FlaskMCP(app, include=["create_item", "search"], read_only=False)
+
+@app.post("/items")
 def create_item():
     data = request.get_json(silent=True) or {}
     return {"created": data}, 201
+
+@app.get("/search")
+def search():
+    return {"q": request.args.get("q", "")}
 ```
 
-### Controlling exposure (important)
+Conceptually, a tool call can pass `body={...}` for POST or `query={"q": "hello"}` for GET.
 
-The library is **deny-by-default for discovery**. Pick what to expose:
+---
+
+## Typed schema inference (best-effort)
+
+When view signatures include typed parameters, `flask-mcp-native` exposes them in the tool signature and manifest.
 
 ```python
-mcp = FlaskMCP(app, include=["hello", "add"])                      # recommended: explicit allowlist (GET-only by default)
-mcp = FlaskMCP(app, include=["hello", "items"], read_only=False)   # allow mutating routes too (explicit)
-mcp = FlaskMCP(app, expose_all=True)                                  # expose all GET routes (use only for trusted/local dev)
-mcp = FlaskMCP(app, expose_all=True, read_only=False)                 # expose everything (dangerous; avoid for agents)
+from pydantic import BaseModel
+from flask import request
+
+class Item(BaseModel):
+    name: str
+    count: int
+
+@app.get("/search")
+def search(limit: int = 5, name: str = ""):
+    return {"limit": request.args.get("limit"), "name": request.args.get("name")}
+
+@app.post("/items")
+def create(body: Item = None):
+    return request.get_json(silent=True) or {}
 ```
 
-### MCP-layer safeguards (optional but recommended)
+Notes:
+- URL/path parameters remain the source of truth for route path args.
+- Non-path typed args (not reserved names) are exposed as tool args and merged into `query` when calling the Flask route.
+- A typed `body`/`payload` annotation is used as the MCP `body` argument annotation/schema hint.
+- Schema detail varies across MCP SDK/Pydantic versions; inspect the real output with `mcp.describe()`.
+
+---
+
+## Tool manifest / introspection
+
+Use the manifest APIs to see exactly what is exposed:
+
+```python
+mcp = FlaskMCP(app, name="demo", include=["hello"], read_only=True)
+mcp.discover()
+
+print(mcp.list_tools())  # list[dict]
+print(mcp.describe())    # {name, version, read_only, expose_all, include, exclude, tools}
+```
+
+`list_tools()` / `describe()` include metadata such as:
+- `name`, `source` (`route` or `manual`), `description`
+- route details: `method`, `rule`, `endpoint`, `parameters`
+- `input_schema` when available from the MCP tool object/SDK
+
+Useful for audits, exposure review, and debugging schema generation.
+
+---
+
+## Safeguards (recommended)
 
 ```python
 mcp = FlaskMCP(
     app,
-    include=["hello", "add"],
-    authorize=lambda ctx: ctx["tool"] in {"hello", "add"},   # deny/allow per call
-    rate_limit_per_minute=60,                                # per-process throttle
-    rate_limit_scope="tool",                                 # "global" (default) or "tool"
-    # rate_limiter=my_redis_limiter,                         # optional shared/distributed limiter hook
-    require_mutation_confirmation=True,                      # fail-closed for mutating methods
-    confirm_mutations=lambda ctx: my_approval_flow(ctx),     # optional custom confirmation hook
-    max_response_bytes=256_000,                              # cap tool output size
+    include=["hello", "create_item"],
+    read_only=False,
+    authorize=lambda ctx: ctx["tool"] in {"hello", "create_item"},
+    rate_limit_per_minute=60,
+    rate_limit_scope="tool",      # "global" (default) or "tool"
+    # rate_limiter=my_redis_limiter,  # optional shared limiter; return False to block
+    require_mutation_confirmation=True,
+    # confirm_mutations=lambda ctx: my_approval_flow(ctx),
+    max_response_bytes=256_000,
 )
 ```
 
-Notes:
-- `authorize` / `confirm_mutations` / `rate_limiter` receive a context dict (`tool`, `method`, `endpoint`, `rule`, `path`, `query`, `has_body`, `body`, `form`, `data`, `headers`). Payload fields are `None` when not supplied.
-- `rate_limiter(ctx)` lets you plug in shared infra (Redis/etc.); return `False` to block.
-- For mutating routes, tool calls accept `body=`, `form=`, `data=`, and `headers=` (headers also work on GET). Only one payload is sent: `body` wins as JSON, otherwise `form` wins, otherwise `data`. The hook context still exposes all values you passed.
-- Safeguards are **process-local by default** (good for a single MCP server process). For multi-worker/networked deployments, use `rate_limiter`/infra-level auth and rate limits too.
+### Hook context
 
-`include` entries may be endpoint names or route rules (e.g. `"/hello/<name>"`).
+`authorize`, `confirm_mutations`, and `rate_limiter` receive a context dict:
+`tool`, `method`, `endpoint`, `rule`, `path`, `query`, `has_body`, `body`, `form`, `data`, `headers`.
+
+Behavior:
+- `authorize` returns `False`/raises -> call denied.
+- `rate_limiter` returns `False`/raises -> call blocked.
+- Mutating methods (`POST/PUT/PATCH/DELETE`) can require confirmation.
+- `require_mutation_confirmation=True` with no `confirm_mutations` hook = fail-closed deny for mutations.
+
+Built-in rate limiting is **per-process**. For multi-worker/shared deployments, use a shared limiter and enforce limits at infrastructure boundaries too.
 
 ---
 
 ## How it works
 
-- Discovers Flask routes from `app.url_map` and registers them as MCP tools (FastMCP on MCP 1.x, MCPServer on 2.x).
-- Invokes routes through Flask's `test_client()` so the normal Flask stack runs: `before_request`, auth, error handlers, status codes, and JSON parsing.
-- Tool names are sanitized (`[a-zA-Z0-9_-]`); multi-method routes get per-method tools.
+1. Reads Flask routes from `app.url_map`.
+2. Filters by `include` / `exclude` / `read_only` / `expose_all`.
+3. Registers MCP tools (manual + discovered routes).
+4. Translates MCP tool calls into Flask `test_client()` requests.
+5. Returns JSON when possible (or text/structured error responses).
+
+Implementation details:
+- Tool names are sanitized (`[a-zA-Z0-9_-]`); multi-method routes get per-method names.
+- A persistent Flask test client is reused (cookies/session can persist across calls).
+- Calls are serialized with a process-local lock.
+- Large responses are truncated to `max_response_bytes`.
+
+---
+
+## Limitations / status
+
+- **Transport:** `stdio` is the default/tested path. `run()` forwards kwargs to the MCP SDK, but HTTP/SSE deployment is not covered by this repo's tests.
+- **Schema depth:** best-effort (depends on MCP SDK/Pydantic behavior); not full OpenAPI parity.
+- **Safeguards scope:** built-in controls are process-local; distributed deployments need infra-level auth/rate limits/approval.
+- **Execution model:** sync WSGI via Flask test client; calls are serialized per process.
+- **Async views:** supported when Flask async support is installed (`flask[async]` / `asgiref`).
 
 ---
 
 ## Production checklist
 
-- [ ] Pass an explicit `include=[...]` allowlist (never expose routes blindly).
-- [ ] Keep `read_only=True` unless mutating tools are intentionally needed.
-- [ ] Add `authorize=` for per-call authz; keep Flask auth/`before_request` guards too.
-- [ ] Add `rate_limit_per_minute=` (+ `rate_limit_scope="tool"` when appropriate).
-- [ ] For mutating tools, set `require_mutation_confirmation=True` or a `confirm_mutations=` hook.
-- [ ] Set `max_response_bytes` appropriately for your agent context.
-- [ ] Run behind a trusted MCP host/environment; enforce real auth/rate-limits at infra for networked/multi-worker deployments.
-
-## Migration (0.1.x -> 0.2.x)
-
-```python
-# before (0.1.x): auto-exposed routes by default
-mcp = FlaskMCP(app)
-
-# after (0.2.x): explicit allowlist required
-mcp = FlaskMCP(app, include=["safe_route_1", "safe_route_2"])
-# or, for local/dev only:
-mcp = FlaskMCP(app, expose_all=True)
-```
-
-## Limitations
-
-- **stdio is the default and tested transport.** `run()` forwards extra kwargs to the MCP SDK; newer SDKs expose `streamable-http`, but HTTP deployment is not covered by this project's tests and needs host-level auth/network controls.
-- **MCP safeguards are process-local.** `authorize`/rate-limit/confirmation hooks run in the MCP server process; for multi-worker or networked deployments also enforce auth/rate-limits/approval at infrastructure level.
-- **Schema is basic.** Argument types come from URL converters; request/response bodies are not fully JSON-schema-described (tools do accept `body`/`form`/`data`/`headers` where relevant).
-- **Sync WSGI execution model.** Route calls run through a persistent Flask test client; a per-process lock serializes calls for safety (cookies/session persist).
-- **Response size capped.** Tool responses are capped (`max_response_bytes`, default 256k).
-- **Async Flask views:** supported when Flask async support is installed (`pip install "flask-mcp-native[async]"`).
+- [ ] Use an explicit `include=[...]` allowlist.
+- [ ] Keep `read_only=True` unless writes are intentionally required.
+- [ ] Add `authorize=` for per-call authorization.
+- [ ] Keep Flask-side auth/validation in place.
+- [ ] Configure `rate_limit_per_minute` and/or `rate_limiter`.
+- [ ] Require confirmation for mutating tools.
+- [ ] Set `max_response_bytes` appropriately.
+- [ ] Enforce network/auth/rate limits at infrastructure for remote or multi-worker deployments.
 
 ---
 
@@ -174,6 +290,30 @@ mcp = FlaskMCP(app, expose_all=True)
 pip install -e ".[dev]"
 pytest -q
 ```
+
+Package checks (same as CI package job):
+
+```bash
+python -m build
+python -m twine check dist/*
+```
+
+---
+
+## Migration (0.1.x -> 0.2.x)
+
+```python
+# Before (0.1.x): auto-exposed routes by default
+mcp = FlaskMCP(app)
+
+# After (0.2.x): explicit allowlist required
+mcp = FlaskMCP(app, include=["safe_route_1", "safe_route_2"])
+
+# Local/dev only
+mcp = FlaskMCP(app, expose_all=True)
+```
+
+---
 
 ## License
 
