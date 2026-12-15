@@ -612,3 +612,35 @@ def test_hook_context_includes_payload():
     assert seen["data"] == "raw"
     assert seen["headers"] == {"X-Test": "3"}
     assert seen["has_body"] is True
+
+
+def test_describe_returns_manifest():
+    app = Flask(__name__)
+    mcp = FlaskMCP(app, name="demo", auto_discover=False, expose_all=True)
+
+    @app.route("/users/<int:uid>")
+    def get_user(uid):
+        return {"id": uid}
+
+    @mcp.tool
+    def ping(x: int) -> int:
+        return x
+
+    mcp.discover()
+    manifest = mcp.describe()
+
+    assert manifest["name"] == "demo"
+    assert manifest["version"]
+    assert manifest["read_only"] is True
+    assert manifest["expose_all"] is True
+    names = [t["name"] for t in manifest["tools"]]
+    assert names == ["get_user", "ping"]
+    route = manifest["tools"][0]
+    assert route["source"] == "route"
+    assert route["method"] == "GET"
+    assert route["rule"] == "/users/<int:uid>"
+    assert route["parameters"]["uid"] == "int"
+    assert route["input_schema"]["type"] == "object"
+    manual = manifest["tools"][1]
+    assert manual["source"] == "manual"
+    assert manual["input_schema"]["properties"]["x"]["type"] == "integer"

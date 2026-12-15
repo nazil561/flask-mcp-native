@@ -70,6 +70,19 @@ def _json_safe(value: Any) -> Any:
     return str(value)
 
 
+def _annotation_name(annotation: Any) -> str:
+    if annotation is inspect._empty:
+        return "any"
+    if isinstance(annotation, str):
+        return annotation
+    if annotation is Any:
+        return "any"
+    name = getattr(annotation, "__name__", None)
+    if name:
+        return name
+    return str(annotation).replace("typing.", "")
+
+
 class FlaskMCP:
     def __init__(
         self,
@@ -129,6 +142,7 @@ class FlaskMCP:
         self._registered_names: set[str] = set()
         self._route_tool_names: set[str] = set()
         self._registered_keys: set[tuple[str, str, str]] = set()
+        self._tool_meta: dict[str, dict[str, Any]] = {}
         self._client: Any = None
         self._client_lock = threading.Lock()
         if app is not None:
@@ -173,6 +187,9 @@ class FlaskMCP:
             self._registered_names.discard(tool_name)
         self._route_tool_names.clear()
         self._registered_keys.clear()
+        for name in list(self._tool_meta):
+            if self._tool_meta[name].get("source") == "route":
+                del self._tool_meta[name]
 
     def discover(self) -> None:
         """(Re)discover routes and register tools. Idempotent/safe to call repeatedly."""
@@ -462,17 +479,78 @@ class FlaskMCP:
         self._registered_names.add(tool_name)
         self._route_tool_names.add(tool_name)
         self._registered_keys.add(key)
+        self._tool_meta[tool_name] = {
+            "name": tool_name,
+            "source": "route",
+            "endpoint": rule.endpoint,
+            "method": method.upper(),
+            "rule": rule_str,
+            "description": description,
+            "parameters": {p.name: _annotation_name(p.annotation) for p in params},
+        }
 
     def tool(self, fn: Any = None, *, name: str | None = None, description: str | None = None):
         def decorator(func: Any) -> Any:
             tool_name = _sanitize_name(name or func.__name__)
             if tool_name in self._registered_names:
                 raise ValueError(f"Tool name already registered: {tool_name}")
-            self.mcp.add_tool(func, name=tool_name, description=description or func.__doc__)
+            desc = description or func.__doc__
+            self.mcp.add_tool(func, name=tool_name, description=desc)
             self._registered_names.add(tool_name)
+            self._tool_meta[tool_name] = {
+                "name": tool_name,
+                "source": "manual",
+                "endpoint": None,
+                "method": None,
+                "rule": None,
+                "description": (desc or "").strip(),
+                "parameters": {
+                    p.name: _annotation_name(p.annotation)
+                    for p in inspect.signature(func).parameters.values()
+                },
+            }
             return func
 
         return decorator(fn) if fn is not None else decorator
+
+    def list_tools(self) -> list[dict[str, Any]]:
+        self._ensure_discovered()
+        out: list[dict[str, Any]] = []
+        tm = self._tool_manager
+        tools = getattr(tm, "_tools", None)
+        if isinstance(tools, dict):
+            items = list(tools.items())
+        else:
+            items = []
+        for name, tool in sorted(items, key=lambda x: x[0]):
+            meta = dict(self._tool_meta.get(name, {}))
+            meta.setdefault("name", name)
+            meta.setdefault("description", getattr(tool, "description", None))
+            schema = getattr(tool, "parameters", None)
+            if isinstance(schema, dict):
+                meta["input_schema"] = schema
+            out.append(meta)
+        return out
+
+    def describe(self) -> dict[str, Any]:
+        self._ensure_discovered()
+        return {
+            "name": getattr(self.mcp, "name", None),
+            "version": self._package_version(),
+            "read_only": self._read_only,
+            "expose_all": self._expose_all,
+            "include": list(self._include) if self._include is not None else None,
+            "exclude": sorted(self._exclude),
+            "tools": self.list_tools(),
+        }
+
+    def _package_version(self) -> str:
+        try:
+            from . import __version__
+
+            return __version__
+        except Exception:
+            return "unknown"
 
     def run(self, transport: str = "stdio", **kwargs: Any) -> None:
         self._ensure_discovered()
