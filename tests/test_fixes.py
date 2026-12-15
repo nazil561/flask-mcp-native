@@ -323,6 +323,18 @@ def test_default_discover_requires_allowlist_or_expose_all():
         mcp.discover()
 
 
+def test_empty_include_exposes_nothing():
+    app = Flask(__name__)
+    mcp = FlaskMCP(app, auto_discover=False, include=[])
+
+    @app.route("/ping")
+    def ping():
+        return {"ok": True}
+
+    mcp.discover()
+    assert list(_tools(mcp).keys()) == []
+
+
 def test_expose_all_allows_discovery_without_include():
     app = Flask(__name__)
     mcp = FlaskMCP(app, auto_discover=False, expose_all=True)

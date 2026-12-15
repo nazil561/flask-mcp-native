@@ -108,7 +108,7 @@ class FlaskMCP:
         self.app: Flask | None = None
         self.mcp = _MCPServer(name or "flask-mcp-native")
         self._auto_discover = auto_discover
-        self._include = list(include) if include else None
+        self._include = list(include) if include is not None else None
         self._exclude = set(exclude or [])
         self._read_only = read_only
         self._max_response_bytes = max(1024, int(max_response_bytes))
