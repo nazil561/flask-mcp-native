@@ -673,8 +673,28 @@ def test_typed_query_and_body_schema_inferred():
 
     create_schema = manifest["create"]["input_schema"]
     body_schema = create_schema["properties"]["body"]
-    assert body_schema["$ref"].endswith("/Item")
-    assert create_schema["$defs"]["Item"]["properties"]["count"]["type"] == "integer"
+    defs = create_schema.get("$defs", {}) or create_schema.get("definitions", {})
+    item_schema = body_schema
+    if "$ref" in body_schema:
+        item_schema = defs.get(body_schema["$ref"].split("/")[-1], body_schema)
+    else:
+        for key in ("anyOf", "allOf", "oneOf"):
+            for entry in body_schema.get(key, []):
+                if not isinstance(entry, dict):
+                    continue
+                if "$ref" in entry:
+                    item_schema = defs.get(entry["$ref"].split("/")[-1], entry)
+                    break
+                if "properties" in entry:
+                    item_schema = entry
+                    break
+            if item_schema is not body_schema:
+                break
+    if "properties" not in item_schema and "$ref" in item_schema:
+        item_schema = defs.get(item_schema["$ref"].split("/")[-1], item_schema)
+    props = item_schema.get("properties", {})
+    assert props.get("count", {}).get("type") == "integer"
+    assert props.get("name", {}).get("type") == "string"
 
     tools = _tools(mcp)
     assert _call(tools["search"], limit=10, name="nazil") == {"limit": "10", "name": "nazil"}

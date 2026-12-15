@@ -576,6 +576,13 @@ class FlaskMCP:
             meta.setdefault("name", name)
             meta.setdefault("description", getattr(tool, "description", None))
             schema = getattr(tool, "parameters", None)
+            if not isinstance(schema, dict):
+                schema = getattr(tool, "inputSchema", None)
+            if not isinstance(schema, dict):
+                fn = getattr(tool, "fn", getattr(tool, "func", None))
+                schema_fn = getattr(fn, "__input_schema__", None)
+                if isinstance(schema_fn, dict):
+                    schema = schema_fn
             if isinstance(schema, dict):
                 meta["input_schema"] = schema
             out.append(meta)
