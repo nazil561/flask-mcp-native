@@ -644,3 +644,38 @@ def test_describe_returns_manifest():
     manual = manifest["tools"][1]
     assert manual["source"] == "manual"
     assert manual["input_schema"]["properties"]["x"]["type"] == "integer"
+
+
+def test_typed_query_and_body_schema_inferred():
+    from typing import TypedDict
+
+    class Item(TypedDict):
+        name: str
+        count: int
+
+    app = Flask(__name__)
+    mcp = FlaskMCP(app, name="demo", auto_discover=False, expose_all=True, read_only=False)
+
+    @app.route("/search")
+    def search(limit: int = 5, name: str = "x"):
+        return {"limit": request.args.get("limit"), "name": request.args.get("name")}
+
+    @app.route("/items", methods=["POST"])
+    def create(body: Item = None):
+        return request.get_json(silent=True)
+
+    mcp.discover()
+    manifest = {t["name"]: t for t in mcp.describe()["tools"]}
+
+    search_schema = manifest["search"]["input_schema"]["properties"]
+    assert search_schema["limit"]["type"] == "integer"
+    assert search_schema["name"]["type"] == "string"
+
+    create_schema = manifest["create"]["input_schema"]
+    body_schema = create_schema["properties"]["body"]
+    assert body_schema["$ref"].endswith("/Item")
+    assert create_schema["$defs"]["Item"]["properties"]["count"]["type"] == "integer"
+
+    tools = _tools(mcp)
+    assert _call(tools["search"], limit=10, name="nazil") == {"limit": "10", "name": "nazil"}
+    assert _call(tools["create"], body={"name": "a", "count": 1}) == {"name": "a", "count": 1}

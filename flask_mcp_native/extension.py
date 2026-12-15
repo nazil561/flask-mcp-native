@@ -83,6 +83,39 @@ def _annotation_name(annotation: Any) -> str:
     return str(annotation).replace("typing.", "")
 
 
+def _normalize_annotation(annotation: Any) -> Any:
+    if annotation is inspect._empty:
+        return Any
+    return annotation
+
+
+def _view_param_schema(view: Any, arg_names: list[str]) -> tuple[list[inspect.Parameter], inspect.Parameter | None]:
+    reserved = set(arg_names) | {"query", "body", "form", "data", "headers", "return"}
+    try:
+        sig = inspect.signature(view)
+    except Exception:
+        return [], None
+
+    query_params: list[inspect.Parameter] = []
+    body_param: inspect.Parameter | None = None
+    for p in sig.parameters.values():
+        if p.name in reserved:
+            if p.name in {"body", "payload"} and body_param is None:
+                body_param = p
+            continue
+        if p.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD):
+            continue
+        query_params.append(
+            inspect.Parameter(
+                p.name,
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                default=p.default,
+                annotation=_normalize_annotation(p.annotation),
+            )
+        )
+    return query_params, body_param
+
+
 class FlaskMCP:
     def __init__(
         self,
@@ -271,7 +304,11 @@ class FlaskMCP:
             )
             for a in arg_names
         ]
-        # optional query params for all methods (simple dict annotation for schema compat)
+
+        view_query_params, view_body_param = _view_param_schema(view, arg_names)
+        for p in view_query_params:
+            params.append(p)
+
         params.append(
             inspect.Parameter(
                 "query",
@@ -281,11 +318,14 @@ class FlaskMCP:
             )
         )
         if needs_body:
+            body_annotation = Any
+            if view_body_param is not None:
+                body_annotation = _normalize_annotation(view_body_param.annotation)
             params.append(
                 inspect.Parameter(
                     "body",
                     inspect.Parameter.POSITIONAL_OR_KEYWORD,
-                    annotation=Any,
+                    annotation=body_annotation,
                     default=None,
                 )
             )
@@ -460,9 +500,18 @@ class FlaskMCP:
 
         runner = _make_call(method, tool_name)
 
+        reserved_kw = set(arg_names) | {"query", "body", "form", "data", "headers"}
+        view_query_names = [p.name for p in view_query_params]
+
         async def _tool(**kwargs: Any) -> Any:
             path_kwargs = {k: kwargs[k] for k in arg_names if k in kwargs}
             query = kwargs.get("query")
+            extra_query = {k: kwargs[k] for k in view_query_names if k in kwargs and kwargs[k] is not None}
+            if extra_query:
+                merged = dict(extra_query)
+                if isinstance(query, dict):
+                    merged.update(query)
+                query = merged
             body = kwargs.get("body") if needs_body else None
             form = kwargs.get("form") if needs_body else None
             data = kwargs.get("data") if needs_body else None
