@@ -1,0 +1,27 @@
+<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 420 128' width='420' height='128' role='img' aria-label='flask-mcp-native dark logo'>
+  <title>flask-mcp-native</title>
+  <defs>
+    <linearGradient id='fmnGradDark' x1='0' y1='0' x2='1' y2='1'>
+      <stop offset='0%' stop-color='#60a5fa'/>
+      <stop offset='55%' stop-color='#818cf8'/>
+      <stop offset='100%' stop-color='#a78bfa'/>
+    </linearGradient>
+    <linearGradient id='fmnLiquidDark' x1='0' y1='0' x2='0' y2='1'>
+      <stop offset='0%' stop-color='#818cf8' stop-opacity='0.6'/>
+      <stop offset='100%' stop-color='#a78bfa' stop-opacity='0.9'/>
+    </linearGradient>
+  </defs>
+  <g transform='translate(8, 8)'>
+    <path d='M54 16 H74 V30 L100 92 Q106 108 88 108 H40 Q22 108 28 92 L54 30 Z' fill='none' stroke='url(#fmnGradDark)' stroke-width='6' stroke-linejoin='round' stroke-linecap='round'/>
+    <line x1='48' y1='16' x2='80' y2='16' stroke='url(#fmnGradDark)' stroke-width='6' stroke-linecap='round'/>
+    <path d='M33 82 H95 L100 92 Q106 108 88 108 H40 Q22 108 28 92 Z' fill='url(#fmnLiquidDark)'/>
+    <line x1='52' y1='94' x2='64' y2='78' stroke='#ffffff' stroke-width='2.5' stroke-linecap='round'/>
+    <line x1='76' y1='94' x2='64' y2='78' stroke='#ffffff' stroke-width='2.5' stroke-linecap='round'/>
+    <line x1='52' y1='94' x2='76' y2='94' stroke='#ffffff' stroke-width='2.5' stroke-linecap='round'/>
+    <circle cx='64' cy='78' r='5.5' fill='#ffffff'/>
+    <circle cx='52' cy='94' r='5.5' fill='#ffffff'/>
+    <circle cx='76' cy='94' r='5.5' fill='#ffffff'/>
+  </g>
+  <text x='150' y='66' font-family='Inter, -apple-system, Segoe UI, sans-serif' font-size='34' font-weight='700' fill='#e5e7eb' letter-spacing='-0.5'>flask-mcp-native</text>
+  <text x='150' y='96' font-family='Inter, -apple-system, Segoe UI, sans-serif' font-size='14' font-weight='500' fill='#94a3b8' letter-spacing='0.2'>Flask to MCP in one line</text>
+</svg>
