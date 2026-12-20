@@ -1,8 +1,16 @@
-# flask-mcp-native
+<div align="center">
 
-![flask-mcp-native logo](docs/logo.svg "#fff")
+# 🧪 **flask-mcp-native**
+
+<p align="center">
+  <a href="https://pypi.org/project/flask-mcp-native/">
+    <img src="docs/logo.svg" alt="flask-mcp-native" height="64">
+  </a>
+</p>
 
 [![PyPI version](https://img.shields.io/pypi/v/flask-mcp-native.svg?color=blue)](https://pypi.org/project/flask-mcp-native/)
+
+</div>
 [![Python Version](https://img.shields.io/pypi/pyversions/flask-mcp-native.svg?color=orange)](https://pypi.org/project/flask-mcp-native/)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](https://opensource.org/licenses/Apache-2.0)
 [![Tests](https://img.shields.io/github/actions/workflow/status/nazil561/flask-mcp-native/test.yml.svg)](https://github.com/nazil561/flask-mcp-native/actions/workflows/test.yml)
