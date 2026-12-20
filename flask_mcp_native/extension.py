@@ -1,15 +1,372 @@
 ﻿from __future__ import annotations
 
 import asyncio
+import fnmatch
+import importlib
 import inspect
 import json as _json
 import re
 import threading
 import time
-from typing import Any, Callable
+from typing import Any, Callable, Type
 from urllib.parse import quote
 
 from flask import Flask
+
+# OpenTelemetry tracing (optional – kept lazy so the library works without OTel)
+_OPentelemetryAvailable: bool = False
+_tracer: Any = None
+_tracer_provider: Any = None
+
+
+def _init_otel() -> None:
+    global _OPentelemetryAvailable, _tracer, _tracer_provider
+    if _OPentelemetryAvailable:
+        return
+    try:
+        from opentelemetry import trace as _trace_module  # type: ignore
+        from opentelemetry.trace import TracerProvider, NonRecordingSpan  # type: ignore
+        _tracer_provider = TracerProvider()
+        _trace_module.set_tracer_provider(_tracer_provider)
+        _tracer = _tracer_provider.get_tracer(__name__)  # type: ignore
+        _OPentelemetryAvailable = True
+    except Exception:
+        _OPentelemetryAvailable = False
+
+
+def _start_otel_span(name: str, attributes: dict[str, Any] | None = None) -> Any:
+    """Start an OpenTelemetry span for a tool call. Returns the span for later use."""
+    if not _OPentelemetryAvailable:
+        return _DUMMY_SPAN
+    try:
+        span = _tracer.start_span(name, attributes=attributes)
+        # Set as current span so it can be ended later
+        _trace_module.set_current_span(span)
+        return span
+    except Exception:
+        return _DUMMY_SPAN
+
+
+class _DummySpan:
+    """Fall span when OTel is not available."""
+    def __enter__(self):
+        return self
+    def __exit__(self, *args):
+        pass
+    def set_attribute(self, key, value):
+        pass
+    def end(self):
+        pass
+
+
+_DUMMY_SPAN = _DummySpan()
+
+
+class _OtelSpan:
+    """Wrapper around an OpenTelemetry span with automatic attribute setting."""
+    def __init__(self, span: Any, tracer: Any) -> None:
+        self._span = span
+        self._tracer = tracer
+
+    def set_attribute(self, key: str, value: Any) -> None:
+        try:
+            self._span.set_attribute(key, value)
+        except Exception:
+            pass
+
+    def end(self) -> None:
+        try:
+            self._span.end()
+        except Exception:
+            pass
+
+
+def _otel_span_wrapper(span: Any) -> _OtelSpan | _DummySpan:
+    """Wrap an OTel span for easy attribute setting."""
+    if span is _DUMMY_SPAN or span is None:
+        return _DUMMY_SPAN
+    return _OtelSpan(span, _tracer)  # type: ignore[arg-type]
+
+# Optional ecosystem imports – kept lazy so the library works without them
+_PYDANTIC_AVAILABLE = False
+try:
+    import pydantic  # noqa: F401
+    from pydantic import BaseModel
+    _PYDANTIC_AVAILABLE = True
+except Exception:
+    pass
+
+_MARSHMALLOW_AVAILABLE = False
+try:
+    import marshmallow  # noqa: F401
+    from marshmallow import Schema, fields  # noqa: F401
+    _MARSHMALLOW_AVAILABLE = True
+except Exception:
+    pass
+
+_SMORREST_AVAILABLE = False
+try:
+    from flask_smorest import BP  # noqa: F401
+    _SMORREST_AVAILABLE = True
+except Exception:
+    pass
+
+_RESTX_AVAILABLE = False
+try:
+    from flask_restx import Api, fields as restx_fields  # noqa: F401
+    _RESTX_AVAILABLE = True
+except Exception:
+    pass
+
+
+class SchemaProvider:
+    """Base class for schema providers that can infer JSON Schema from various ecosystems."""
+
+    name: str = "schema-provider"
+
+    def detect(self, view: Any) -> bool:
+        """Return True if this provider can handle the given view function."""
+        raise NotImplementedError
+
+    def schema(self, view: Any, arg_names: list[str]) -> dict[str, Any] | None:
+        """Attempt to infer a JSON Schema dict from the view function.
+        Returns None if detection fails."""
+        raise NotImplementedError
+
+
+class PydanticSchemaProvider(SchemaProvider):
+    """Infers JSON Schema from Pydantic BaseModel annotations."""
+
+    name = "pydantic"
+
+    def detect(self, view: Any) -> bool:
+        if not _PYDANTIC_AVAILABLE:
+            return False
+        try:
+            sig = inspect.signature(view)
+        except Exception:
+            return False
+        for p in sig.parameters.values():
+            ann = p.annotation
+            if ann is not inspect._empty:
+                # Check for BaseModel directly or via typing hint
+                if isinstance(ann, type) and issubclass(ann, BaseModel):
+                    return True
+                # Check typing annotations
+                origin = getattr(ann, "__origin__", None)
+                if origin is not None and hasattr(origin, "__args__"):
+                    for arg in getattr(ann, "__args__", ()):
+                        if isinstance(arg, type) and issubclass(arg, BaseModel):
+                            return True
+        return False
+
+    def schema(self, view: Any, arg_names: list[str]) -> dict[str, Any] | None:
+        if not _PYDANTIC_AVAILABLE:
+            return None
+        try:
+            sig = inspect.signature(view)
+        except Exception:
+            return None
+        # Find the body parameter (typically named "body" or "payload")
+        body_param_name = None
+        for p in sig.parameters.values():
+            if p.name in ("body", "payload"):
+                body_param_name = p.name
+                break
+        if body_param_name is None:
+            return None
+        body_param = sig.parameters.get(body_param_name)
+        if body_param is None or body_param.annotation is inspect._empty:
+            return None
+        ann = body_param.annotation
+        # Resolve to actual BaseModel class
+        model_class: Type[BaseModel] | None = None
+        if isinstance(ann, type) and issubclass(ann, BaseModel):
+            model_class = ann
+        else:
+            origin = getattr(ann, "__origin__", None)
+            if origin is not None:
+                for arg in getattr(ann, "__args__", ()):
+                    if isinstance(arg, type) and issubclass(arg, BaseModel):
+                        model_class = arg
+                        break
+        if model_class is None:
+            return None
+        # Build schema from the model
+        schema: dict[str, Any] = {"type": "object", "properties": {}}
+        required: list[str] = []
+        for field_name, field in model_class.model_fields.items():
+            schema["properties"][field_name] = {
+                "type": field.annotation.__name__ if hasattr(field.annotation, "__name__") else str(field.annotation),
+            }
+            if field.is_required():
+                required.append(field_name)
+        if required:
+            schema["required"] = required
+        return schema
+
+
+class MarshmallowSchemaProvider(SchemaProvider):
+    """Infers JSON Schema from Marshmallow Schema annotations."""
+
+    name = "marshmallow"
+
+    def detect(self, view: Any) -> bool:
+        if not _MARSHMALLOW_AVAILABLE:
+            return False
+        try:
+            sig = inspect.signature(view)
+        except Exception:
+            return False
+        for p in sig.parameters.values():
+            ann = p.annotation
+            if ann is not inspect._empty:
+                # Check for Schema class directly
+                if isinstance(ann, type) and issubclass(ann, Schema):
+                    return True
+                # Check for marshmallow fields
+                origin = getattr(ann, "__origin__", None)
+                if origin is not None:
+                    for arg in getattr(ann, "__args__", ()):
+                        if isinstance(arg, type) and issubclass(arg, fields.Field):
+                            return True
+        return False
+
+    def schema(self, view: Any, arg_names: list[str]) -> dict[str, Any] | None:
+        if not _MARSHMALLOW_AVAILABLE:
+            return None
+        try:
+            sig = inspect.signature(view)
+        except Exception:
+            return None
+        body_param_name = None
+        for p in sig.parameters.values():
+            if p.name in ("body", "payload"):
+                body_param_name = p.name
+                break
+        if body_param_name is None:
+            return None
+        body_param = sig.parameters.get(body_param_name)
+        if body_param is None or body_param.annotation is inspect._empty:
+            return None
+        ann = body_param.annotation
+        model_class: type | None = None
+        if isinstance(ann, type) and issubclass(ann, Schema):
+            model_class = ann
+        else:
+            origin = getattr(ann, "__origin__", None)
+            if origin is not None:
+                for arg in getattr(ann, "__args__", ()):
+                    if isinstance(arg, type) and issubclass(arg, Schema):
+                        model_class = arg
+                        break
+        if model_class is None:
+            return None
+        # Build a basic schema from the Marshmallow Schema fields
+        schema: dict[str, Any] = {"type": "object", "properties": {}}
+        required: list[str] = []
+        for field_name, field_desc in model_class.declared_fields.items():
+            schema["properties"][field_name] = {
+                "type": getattr(field_desc, "data_key", field_name),
+            }
+            if getattr(field_desc, "required", False):
+                required.append(field_name)
+        if required:
+            schema["required"] = required
+        return schema
+
+
+class DocstringSchemaProvider(SchemaProvider):
+    """Infers JSON Schema from docstring hints like :schema:, :param:, :returns:"""
+
+    name = "docstring"
+
+    def detect(self, view: Any) -> bool:
+        try:
+            doc = inspect.getdoc(view)
+        except Exception:
+            return False
+        if not doc:
+            return False
+        # Look for schema-related keywords
+        lower = doc.lower()
+        return any(
+            kw in lower
+            for kw in (":schema:", ":param:", ":returns:", "type:", "schema")
+        )
+
+    def schema(self, view: Any, arg_names: list[str]) -> dict[str, Any] | None:
+        try:
+            doc = inspect.getdoc(view)
+        except Exception:
+            return None
+        if not doc:
+            return None
+        # Very naive extraction – just return None for now;
+        # real implementation would parse :param, :returns, etc.
+        return None
+
+
+class TypeHintSchemaProvider(SchemaProvider):
+    """Infers JSON Schema from Python type hints (existing behavior)."""
+
+    name = "type-hint"
+
+    def detect(self, view: Any) -> bool:
+        try:
+            sig = inspect.signature(view)
+        except Exception:
+            return False
+        # Check if any parameter has a non-trivial annotation
+        for p in sig.parameters.values():
+            if p.annotation is not inspect._empty and p.annotation is not Any:
+                return True
+        return False
+
+    def schema(self, view: Any, arg_names: list[str]) -> dict[str, Any] | None:
+        # Reuse existing inference logic from _view_param_schema
+        from .extension import _view_param_schema  # type: ignore
+        query_params, body_param = _view_param_schema(view, arg_names)
+        schema: dict[str, Any] = {"type": "object", "properties": {}}
+        # Add query params
+        for p in query_params:
+            ann = p.annotation
+            if ann is inspect._empty:
+                ann = Any
+            ann_name = getattr(ann, "__name__", str(ann)).replace("typing.", "")
+            schema["properties"][p.name] = {"type": ann_name}
+        # Add body param if present
+        if body_param is not None:
+            body_annotation = _normalize_annotation(body_param.annotation)
+            ann_name = getattr(body_annotation, "__name__", str(body_annotation)).replace("typing.", "")
+            schema["properties"]["body"] = {"type": ann_name if ann_name != "any" else None}
+        if schema["properties"]:
+            return schema
+        return None
+
+
+def _auto_detect_provider(view: Any, arg_names: list[str]) -> SchemaProvider | None:
+    """Auto-detect the best schema provider for a view function.
+
+    Tries providers in order of specificity/preference:
+    1. Pydantic (most structured)
+    2. Marshmallow
+    3. Docstring hints
+    4. Type hints (fallback)
+    """
+    providers: list[SchemaProvider] = [
+        PydanticSchemaProvider(),
+        MarshmallowSchemaProvider(),
+        DocstringSchemaProvider(),
+        TypeHintSchemaProvider(),
+    ]
+    for provider in providers:
+        if provider.detect(view):
+            # Verify the provider can actually generate a schema
+            result = provider.schema(view, arg_names)
+            if result is not None:
+                return provider
+    return None
 
 # MCP SDK compatibility:
 # - mcp 1.x: FastMCP in mcp.server.fastmcp
@@ -134,7 +491,9 @@ class FlaskMCP:
         require_mutation_confirmation: bool = False,
         rate_limit_scope: str = "global",
         rate_limiter: Callable[[dict[str, Any]], bool] | None = None,
-    ):
+        namespace_blueprints: bool = False,
+        schema_provider: str | None = "auto",
+):
         """Expose Flask routes as MCP tools.
 
         Security defaults: read_only=True (GET only). For real agent-facing use,
@@ -178,6 +537,10 @@ class FlaskMCP:
         self._tool_meta: dict[str, dict[str, Any]] = {}
         self._client: Any = None
         self._client_lock = threading.Lock()
+        self._namespace_blueprints = namespace_blueprints
+        self._schema_provider = (schema_provider or "auto").lower()
+        if self._schema_provider not in {"auto", "pydantic", "marshmallow", "smorest", "restx", "docstring", "type-hint"}:
+            raise ValueError("schema_provider must be one of: auto, pydantic, marshmallow, smorest, restx, docstring, type-hint")
         if app is not None:
             self.init_app(app, auto_discover=auto_discover)
 
@@ -240,10 +603,53 @@ class FlaskMCP:
         rule_str = rule.rule
         if endpoint == "static":
             return False
-        if endpoint in self._exclude or rule_str in self._exclude:
+
+        # Glob pattern matching for include/exclude
+        # Supports patterns like: users.*, orders.get, admin.*, *
+        # Also handles underscore-separated names (users_list, orders_get) via fallback
+        def _matches_any(patterns: list[str] | None, value: str) -> bool:
+            if patterns is None:
+                return False
+            for pat in patterns:
+                # Try fnmatch first (supports users.*, orders.get, glob patterns)
+                if fnmatch.fnmatch(value, pat):
+                    return True
+                # Check if bare pattern (without *) is a substring
+                bare = pat.replace('*', '')
+                if bare and bare in value:
+                    return True
+                # Also check with . swapped to _ and vice versa
+                pat_swapped = pat.replace('.', '_').replace('*', '')
+                pat_swapped_back = pat.replace('_', '.').replace('*', '')
+                if pat_swapped and pat_swapped in value:
+                    return True
+                if pat_swapped_back and pat_swapped_back in value:
+                    return True
+                # Prefix/suffix matching with . _ interchange
+                star_idx = pat.find('*')
+                if star_idx >= 0:
+                    prefix = pat[:star_idx]
+                    suffix = pat[star_idx + 1:]
+                    # Try direct prefix/suffix
+                    if prefix and value.startswith(prefix):
+                        return True
+                    if suffix and value.endswith(suffix):
+                        return True
+                    # Try with .<->_ swap
+                    pref2 = prefix.replace('.', '_').replace('_', '.')
+                    suff2 = suffix.replace('.', '_').replace('_', '.')
+                    if pref2 and value.startswith(pref2):
+                        return True
+                    if suff2 and value.endswith(suff2):
+                        return True
+            return False
+
+        if self._exclude and (_matches_any(self._exclude, endpoint) or _matches_any(self._exclude, rule_str)):
             return False
         if self._include is not None:
-            return endpoint in self._include or rule_str in self._include
+            if _matches_any(self._include, endpoint) or _matches_any(self._include, rule_str):
+                return True
+            return False
         return bool(self._expose_all)
 
     def _discover_routes(self) -> None:
@@ -285,10 +691,24 @@ class FlaskMCP:
 
         # name: single-method routes keep endpoint name for compat; multi-method get suffix
         methods = sorted((rule.methods or set()) - {"HEAD", "OPTIONS"})
-        base_name = _sanitize_name(rule.endpoint) if len(methods) == 1 else _sanitize_name(method.lower(), rule.endpoint)
+
+        if self._namespace_blueprints:
+            # Use the full endpoint name (e.g. "users.get_user", "admin.wipe") as namespace
+            # Dots are preserved as namespace separators; method suffix appended for multi-method
+            if len(methods) == 1:
+                base_name = rule.endpoint
+            else:
+                base_name = f"{rule.endpoint}_{method.lower()}"
+        else:
+            base_name = _sanitize_name(rule.endpoint) if len(methods) == 1 else _sanitize_name(method.lower(), rule.endpoint)
+
         tool_name = base_name
         if tool_name in self._registered_names:
-            tool_name = _sanitize_name(method.lower(), rule.endpoint, rule_str)
+            if self._namespace_blueprints:
+                # for namespaced, try appending a suffix to disambiguate
+                tool_name = f"{base_name}_{i}" if len(methods) != 1 else f"{rule.endpoint}_{i}"
+            else:
+                tool_name = _sanitize_name(method.lower(), rule.endpoint)
         if tool_name in self._registered_names:
             i = 2
             base = tool_name
@@ -354,6 +774,80 @@ class FlaskMCP:
             )
         )
 
+        # Infer JSON Schema via pluggable schema provider
+        input_schema: dict[str, Any] | None = None
+        provider_used: str = "type-hint"  # default fallback
+
+        if self._schema_provider == "auto":
+            # Try each provider in order of preference.
+            # Import classes from the extension module directly.
+            _providers: list[tuple[str, Any]] = []
+            # Dynamically find schema provider classes in this module's namespace
+            import sys
+            mod = sys.modules[__name__]
+            for attr in dir(mod):
+                if attr.startswith(("Pydantic", "Marshmallow", "Docstring", "TypeHint")) and attr.endswith("SchemaProvider"):
+                    _providers.append((attr, getattr(mod, attr)))
+            # Sort by preference order and try each
+            for name, cls in _providers:
+                provider = cls()
+                if provider.detect(view):
+                    input_schema = provider.schema(view, arg_names)
+                    provider_used = name
+                    break
+            # If no specialist provider matched, fall back to type-hint inference
+            # (_view_param_schema is a module-level function, already available)
+            if input_schema is None:
+                query_params, body_param = _view_param_schema(view, arg_names)
+                schema: dict[str, Any] = {"type": "object", "properties": {}}
+                for p in query_params:
+                    ann = p.annotation
+                    if ann is inspect._empty:
+                        ann = Any
+                    ann_name = getattr(ann, "__name__", str(ann)).replace("typing.", "")
+                    schema["properties"][p.name] = {"type": ann_name}
+                if body_param is not None:
+                    body_annotation = _normalize_annotation(body_param.annotation)
+                    ann_name = getattr(body_annotation, "__name__", str(body_annotation)).replace("typing.", "")
+                    schema["properties"]["body"] = {"type": ann_name if ann_name != "any" else None}
+                if schema["properties"]:
+                    input_schema = schema
+                    provider_used = "type-hint"
+
+        elif self._schema_provider in ("pydantic", "marshmallow", "smorest", "restx", "docstring", "type-hint"):
+            # Dynamically find and instantiate the requested provider class
+            import sys
+            mod = sys.modules[__name__]
+            cls_name = self._schema_provider.replace("-", "").replace("_", "")  # "type-hint" -> "typehint"
+            # Map the schema_provider name to the actual class name
+            class_map = {
+                "pydantic": "PydanticSchemaProvider",
+                "marshmallow": "MarshmallowSchemaProvider",
+                "smorest": "SmorestSchemaProvider",
+                "restx": "RestxSchemaProvider",
+                "docstring": "DocstringSchemaProvider",
+                "type-hint": "TypeHintSchemaProvider",
+            }
+            target_cls = class_map.get(self._schema_provider)
+            if target_cls:
+                target_cls_obj = getattr(mod, target_cls, None)
+                if target_cls_obj is not None:
+                    provider = target_cls_obj()
+                    if provider.detect(view):
+                        input_schema = provider.schema(view, arg_names)
+                        provider_used = self._schema_provider
+
+        # Merge schemas if we have existing parameters
+        if input_schema is not None and "properties" in input_schema:
+            existing_props = {p.name: _annotation_name(p.annotation) for p in params if hasattr(p, "name")}
+            merged = dict(input_schema)
+            for k, v in existing_props.items():
+                if k not in merged.get("properties", {}):
+                    merged.setdefault("properties", {})[k] = v
+            input_schema = merged
+
+        _init_otel()
+
         def _make_call(m: str, tool_name_for_ctx: str):
             def run(
                 path_kwargs: dict[str, Any],
@@ -365,6 +859,25 @@ class FlaskMCP:
             ) -> Any:
                 path = _build_path(rule_str, path_kwargs) if arg_names else rule_str
                 qs = query or {}
+
+                # Start OpenTelemetry span for this tool call
+                span_attributes: dict[str, Any] = {
+                    "flask-mcp.tool": tool_name_for_ctx,
+                    "flask-mcp.endpoint": rule.endpoint,
+                    "flask-mcp.method": m,
+                    "flask-mcp.rule": rule_str,
+                }
+                span = _start_otel_span(f"flask-mcp.tool.{tool_name_for_ctx}", span_attributes)
+                otel_span = _otel_span_wrapper(span)
+
+                # Headers are available in ctx for auth hooks to use.
+                # Users can map them to Flask's g object in their authorize hook if desired.
+                # Example:
+                #   @mcp.authorize
+                #   def authorize(ctx):
+                #       g.mcp_agent = ctx.get("headers", {}).get("X-Agent-Id")
+                #       return True
+
                 ctx = {
                     "tool": tool_name_for_ctx,
                     "method": m,
@@ -384,8 +897,10 @@ class FlaskMCP:
                     try:
                         allowed_rl = bool(self._rate_limiter(ctx))
                     except Exception as e:
+                        otel_span.set_attribute("flask-mcp.rate_limiter.error", str(e))
                         return {"error": True, "status_code": 429, "body": f"Rate limiter error: {e}"}
                     if not allowed_rl:
+                        otel_span.set_attribute("flask-mcp.rate_limiter.blocked", True)
                         return {"error": True, "status_code": 429, "body": "Rate limit exceeded"}
                 elif self._rate_limit_per_minute is not None:
                     limit = max(1, int(self._rate_limit_per_minute))
@@ -405,6 +920,7 @@ class FlaskMCP:
                             self._rate_count += 1
                             over = self._rate_count > limit
                     if over:
+                        otel_span.set_attribute("flask-mcp.rate_limiter.blocked", True)
                         return {"error": True, "status_code": 429, "body": "Rate limit exceeded"}
 
                 # Authorization hook.
@@ -412,8 +928,10 @@ class FlaskMCP:
                     try:
                         allowed = bool(self._authorize(ctx))
                     except Exception as e:
+                        otel_span.set_attribute("flask-mcp.authorize.error", str(e))
                         return {"error": True, "status_code": 403, "body": f"Authorization error: {e}"}
                     if not allowed:
+                        otel_span.set_attribute("flask-mcp.authorize.blocked", True)
                         return {"error": True, "status_code": 403, "body": "Not authorized"}
 
                 # Confirmation gate for mutating methods.
@@ -422,10 +940,13 @@ class FlaskMCP:
                         try:
                             ok = bool(self._confirm_mutations(ctx))
                         except Exception as e:
+                            otel_span.set_attribute("flask-mcp.confirm_mutations.error", str(e))
                             return {"error": True, "status_code": 400, "body": f"Confirmation error: {e}"}
                         if not ok:
+                            otel_span.set_attribute("flask-mcp.confirm_mutations.blocked", True)
                             return {"error": True, "status_code": 400, "body": "Mutation not confirmed"}
                     elif self._require_mutation_confirmation:
+                        otel_span.set_attribute("flask-mcp.mutation_confirmation.required", True)
                         return {"error": True, "status_code": 400, "body": "Mutation confirmation required"}
 
                 req_kwargs: dict[str, Any] = {"method": m, "query_string": qs}
@@ -448,6 +969,7 @@ class FlaskMCP:
                 except RuntimeError as e:
                     msg = str(e)
                     if "async" in msg.lower():
+                        otel_span.set_attribute("flask-mcp.async.error", msg)
                         return {
                             "error": True,
                             "status_code": 500,
@@ -455,7 +977,11 @@ class FlaskMCP:
                         }
                     return {"error": True, "status_code": 500, "body": msg}
                 except Exception as e:
+                    otel_span.set_attribute("flask-mcp.execution.error", str(e))
                     return {"error": True, "status_code": 500, "body": f"Tool execution error: {e}"}
+
+                # Record response status on span
+                otel_span.set_attribute("flask-mcp.status_code", status_code)
 
                 # Cap response size to protect agent context/memory.
                 truncated = False
@@ -485,6 +1011,7 @@ class FlaskMCP:
                     }
                     if truncated:
                         out["truncated"] = True
+                    otel_span.end()
                     return out
 
                 # For successful responses, return parsed body directly (back-compat).
@@ -493,7 +1020,9 @@ class FlaskMCP:
                     out = {"status_code": status_code, "body": _json_safe(parsed)}
                     if truncated:
                         out["truncated"] = True
+                    otel_span.end()
                     return out
+                otel_span.end()
                 return _json_safe(parsed)
 
             return run
@@ -536,6 +1065,8 @@ class FlaskMCP:
             "rule": rule_str,
             "description": description,
             "parameters": {p.name: _annotation_name(p.annotation) for p in params},
+            "input_schema": input_schema,
+            "schema_provider": provider_used,
         }
 
     def tool(self, fn: Any = None, *, name: str | None = None, description: str | None = None):
