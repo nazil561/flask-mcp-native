@@ -5,7 +5,7 @@
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](https://opensource.org/licenses/Apache-2.0)
 [![Tests](https://img.shields.io/github/actions/workflow/status/nazil561/flask-mcp-native/test.yml.svg)](https://github.com/nazil561/flask-mcp-native/actions/workflows/test.yml)
 [![Stars](https://img.shields.io/github/stars/nazil561/flask-mcp-native.svg?style=social)](https://github.com/nazil561/flask-mcp-native/stargazers)
-[![Fortunes](https://img.shields.io/badge/made%20with-Flask-6600ff.svg)](https://flask.palletsprojects.com/)
+[![fortune](https://img.shields.io/badge/made%20with-Flask-6600ff.svg)](https://flask.palletsprojects.com/)
 
 **Status:** `v0.1.0` — early release. Core is tested. See [Limitations](#limitations-v010) before production use.
 
@@ -22,7 +22,7 @@ from flask_mcp_native import FlaskMCP
 app = Flask(__name__)
 mcp = FlaskMCP(app)
 
-@ app.route("/hello")
+@app.route("/hello")
 def hello():
     """Say hello."""
     return {"message": "hi"}
@@ -33,6 +33,8 @@ mcp.run()
 Routes auto-register as MCP tools (lazy discovery at run time).
 URL params become typed tool args. POST body becomes a `body: dict`.
 Add custom tools with `@mcp.tool`.
+
+📦 **Download the logo:** [logo.svg](docs/logo.svg) | [logo-dark.svg](docs/logo-dark.svg)
 
 ---
 
@@ -55,7 +57,7 @@ The alternative was: migrate to FastAPI, or hand-write an MCP server duplicating
 
 ---
 
-## ⚙️ Installation
+## 🛠️ Installation
 
 ```bash
 pip install flask-mcp-native
@@ -103,18 +105,6 @@ mcp.run(transport="stdio")
 
 ---
 
-## 🛠️ Features
-
-- **Lazy route discovery** - routes register as tools at runtime
-- **Typed URL parameters** - `<int:uid`, `<float:price`, `<path:filepath>
-- **POST body support** - JSON body passed as `body` parameter
-- **Include/exclude allowlists** - control which routes expose as tools
-- **Custom `@mcp.tool` decorator** - add standalone tools anywhere
-- **STDIO and SSE transports** - choose your integration method
-- **One-line setup** - minimal boilerplate
-
----
-
 ## 📁 Project Structure
 
 ```
@@ -122,6 +112,9 @@ flask-mcp-native/
 ├── flask_mcp_native/
 │   ├── __init__.py       # Package init, version v0.1.1
 │   └── extension.py      # FlaskMCP core implementation
+├── docs/
+│   ├── logo.svg          # Professional main logo (128×128)
+│   └── logo-dark.svg     # Dark mode wordmark
 ├── examples/
 │   └── demo_app.py       # Demo Flask application with routes
 ├── .github/

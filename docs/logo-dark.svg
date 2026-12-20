@@ -1,0 +1,88 @@
+<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<!--
+  flask-mcp-native — Dark Mode Wordmark
+  Light-on-dark version for documentation backgrounds.
+  Flask indigo gradient → MCP purple gradient, subtle glow.
+-->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 420 128" width="420" height="128" role="img" aria-label="flask-mcp-native dark wordmark">
+  <title>flask-mcp-native</title>
+  <defs>
+    <!-- Dark-mode flask body gradient -->
+    <linearGradient id="fmnBodyD" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="50%" stop-color="#6366f1"/>
+      <stop offset="100%" stop-color="#a855f7"/>
+    </linearGradient>
+
+    <!-- Dark-mode liquid gradient -->
+    <linearGradient id="fmnLiquidD" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#a78bfa"/>
+      <stop offset="100%" stop-color="#f472b6"/>
+    </linearGradient>
+
+    <!-- Subtle gloss for dark mode -->
+    <linearGradient id="fmnGlossD" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.3"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0"/>
+    </linearGradient>
+
+    <!-- Dark hub glow -->
+    <radialGradient id="fmnHubGlowD" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.8"/>
+      <stop offset="50%" stop-color="#c4b5fd" stop-opacity="0.4"/>
+      <stop offset="100%" stop-color="#c4b5fd" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+
+  <!-- Outer subtle glow -->
+  <circle cx="70" cy="74" r="56" fill="#6366f1" opacity="0.05"/>
+
+  <!-- Flask neck rim (dark mode) -->
+  <rect x="58" y="8" width="26" height="9" rx="3" fill="url(#fmnBodyD)"/>
+  <rect x="58" y="8" width="26" height="3" rx="1.5" fill="url(#fmnGlossD)"/>
+
+  <!-- Flask body -->
+  <path d="M64 15 L82 15 L82 42 L114 106 Q122 120 106 120 L34 120 Q18 120 26 106 L64 42 Z"
+        fill="url(#fmnBodyD)"/>
+
+  <!-- Glass highlight -->
+  <path d="M68 44 L54 100 Q53 104 55 106 L57 106 Q54 104 55 100 L70 46 Z"
+        fill="#ffffff" opacity="0.18"/>
+
+  <!-- Liquid -->
+  <path d="M35 92 L101 92 L106 106 Q114 118 100 118 L38 118 Q12 118 28 106 Z"
+        fill="url(#fmnLiquidD)"/>
+
+  <!-- Liquid highlight -->
+  <ellipse cx="68" cy="92" rx="40" ry="3" fill="#e9d5ff" opacity="0.6"/>
+
+  <!-- MCP hub inside liquid -->
+  <line x1="52" y1="112" x2="68" y2="92"
+        stroke="#ffffff" stroke-width="2.5" stroke-linecap="round"/>
+  <line x1="84" y1="112" x2="68" y2="92"
+        stroke="#ffffff" stroke-width="2.5" stroke-linecap="round"/>
+  <line x1="52" y1="112" x2="84" y2="112"
+        stroke="#ffffff" stroke-width="2.5" stroke-linecap="round"/>
+
+  <!-- Hub glow -->
+  <circle cx="68" cy="92" r="13" fill="url(#fmnHubGlowD)"/>
+
+  <!-- Node dots -->
+  <circle cx="68" cy="92" r="5" fill="#ffffff"/>
+  <circle cx="52" cy="112" r="4" fill="#ffffff"/>
+  <circle cx="84" cy="112" r="4" fill="#ffffff"/>
+  <circle cx="68" cy="92" r="2" fill="#c084fc"/>
+
+  <!-- Center accent -->
+  <circle cx="68" cy="92" r="3" fill="#a855f7"/>
+
+  <!-- Dark wordmark text -->
+  <text x="170" y="68" font-family="Inter, -apple-system, 'Segoe UI', system-ui, sans-serif"
+        font-size="38" font-weight="900" fill="#f8fafc" letter-spacing="-0.5">
+    flask-mcp-native
+  </text>
+  <text x="170" y="96" font-family="Inter, -apple-system, 'Segoe UI', system-ui, sans-serif"
+        font-size="13" font-weight="500" fill="#94a3b8" letter-spacing="0.1">
+    Flask to MCP in one line
+  </text>
+</svg>
