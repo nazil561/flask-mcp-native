@@ -1,5 +1,7 @@
 # flask-mcp-native
 
+![flask-mcp-native logo](docs/logo.svg "#fff")
+
 [![PyPI version](https://img.shields.io/pypi/v/flask-mcp-native.svg?color=blue)](https://pypi.org/project/flask-mcp-native/)
 [![Python Version](https://img.shields.io/pypi/pyversions/flask-mcp-native.svg?color=orange)](https://pypi.org/project/flask-mcp-native/)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](https://opensource.org/licenses/Apache-2.0)
