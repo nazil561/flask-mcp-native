@@ -2,12 +2,20 @@
 
 > Expose a Flask application as an MCP server with one line of code.
 
-[![PyPI version](https://img.shields.io/pypi/v/flask-mcp-native.svg)](https://pypi.org/project/flask-mcp-native/)
-[![Python versions](https://img.shields.io/pypi/pyversions/flask-mcp-native.svg)](https://pypi.org/project/flask-mcp-native/)
-[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](https://opensource.org/licenses/Apache-2.0)
-[![Tests](https://img.shields.io/github/actions/workflow/status/nazil561/flask-mcp-native/test.yml.svg)](https://github.com/nazil561/flask-mcp-native/actions/workflows/test.yml)
+[![PyPI version](https://img.shields.io/pypi/v/flask-mcp-native.svg?style=for-the-badge&logo=pypi&logoColor=white)](https://pypi.org/project/flask-mcp-native/)
+[![Python versions](https://img.shields.io/pypi/pyversions/flask-mcp-native.svg?style=for-the-badge&logo=python&logoColor=white)](https://pypi.org/project/flask-mcp-native/)
+[![License](https://img.shields.io/badge/License-Apache_2.0-0e9688.svg?style=for-the-badge)](https://opensource.org/licenses/Apache-2.0)
+[![Tests](https://img.shields.io/github/actions/workflow/status/nazil561/flask-mcp-native/test.yml?style=for-the-badge&label=tests)](https://github.com/nazil561/flask-mcp-native/actions/workflows/test.yml)
+[![MCP Protocol](https://img.shields.io/badge/MCP-1.x%20%7C%202.x-06b6d4?style=for-the-badge)](https://modelcontextprotocol.io)
 
-**Status:** `v0.1.0` — early release. Core is tested. See [Limitations](#limitations-v010) before production use.
+<div align="center">
+
+<img src="./docs/logo.svg" alt="flask-mcp-native logo" width="200" />
+
+<h1 style="margin:10px 0 5px;">flask-mcp-native</h1>
+<p style="color:64748b; margin-bottom:20px;">Zero-Trust Native MCP Server for Flask.</p>
+
+</div>
 
 ---
 
@@ -18,7 +26,7 @@ The [Model Context Protocol](https://modelcontextprotocol.io) (MCP) lets AI agen
 This library fills the gap — keep your Flask app, get MCP support without migrating frameworks.
 
 | Feature | `fastapi-mcp` (FastAPI) | `flask-mcp-native` (Flask) |
-| :--- | :--- | :--- |
+| :--- | :---: | :---: |
 | Route auto-discovery | ✅ | ✅ |
 | Typed tool arguments | ✅ | ✅ (from URL converters) |
 | stdio transport | ✅ | ✅ |
@@ -57,13 +65,16 @@ mcp.run()
 
 Routes auto-register as MCP tools (lazy discovery at run time).
 URL params become typed tool args. POST body becomes a `body: dict`.
-Add custom tools with `@mcp.tool`. MIT.
+Add custom tools with `@mcp.tool`.
 
 ---
 
-## 📦 Download Logo
+## 📦 Logo
 
-[logo.svg](docs/logo.svg)
+<div align="center">
+<img src="./docs/logo.svg" alt="flask-mcp-native logo" width="150" />
+<img src="./docs/logo-dark.svg" alt="flask-mcp-native dark wordmark" width="250" />
+</div>
 
 ---
 

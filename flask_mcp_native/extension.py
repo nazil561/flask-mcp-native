@@ -2,7 +2,11 @@ from __future__ import annotations
 import asyncio, inspect, re
 from typing import Any, Callable, Optional
 from flask import Flask
-from mcp.server.fastmcp import FastMCP
+
+try:
+    from mcp.server.fastmcp import FastMCP as MCPServer
+except ImportError:
+    from mcp.server.mcpserver import MCPServer
 
 _CONVERTER_TYPES = {
     "IntegerConverter": int, "FloatConverter": float,
@@ -23,7 +27,7 @@ def _arg_type(rule, name):
 class FlaskMCP:
     def __init__(self, app=None, name=None, auto_discover=True):
         self.app = None
-        self.mcp = FastMCP(name or "flask-mcp-native")
+        self.mcp = MCPServer(name or "flask-mcp-native")
         self._auto_discover = auto_discover
         self._discovered = False
         if app is not None:
