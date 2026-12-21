@@ -1,137 +1,180 @@
 <div align="center">
 
-<img src="./docs/logo.svg" alt="flask-mcp-native — Zero-Trust Native MCP Server for Flask" width="100%" />
+<img src="./docs/banner.svg" alt="flask-mcp-native — Native Model Context Protocol for Flask" width="100%" />
 
-<br/>
+<br />
 
-**Zero-Trust Native MCP Server for Flask.**  
-Expose your Flask application as a policy-protected, schema-aware, observable MCP server — without rewriting your app in FastAPI.
+**Expose Flask routes and Python functions as MCP tools.**
+
+Keep your Flask application and give MCP-compatible clients a simple stdio interface to its tools.
 
 [![PyPI version](https://img.shields.io/pypi/v/flask-mcp-native.svg?style=for-the-badge&logo=pypi&logoColor=white)](https://pypi.org/project/flask-mcp-native/)
 [![Python versions](https://img.shields.io/pypi/pyversions/flask-mcp-native.svg?style=for-the-badge&logo=python&logoColor=white)](https://pypi.org/project/flask-mcp-native/)
 [![License](https://img.shields.io/badge/License-Apache_2.0-0e9688.svg?style=for-the-badge)](LICENSE)
 [![Tests](https://img.shields.io/github/actions/workflow/status/nazil561/flask-mcp-native/test.yml?style=for-the-badge&label=tests)](https://github.com/nazil561/flask-mcp-native/actions/workflows/test.yml)
-[![MCP Protocol](https://img.shields.io/badge/MCP-1.x%20%7C%202.x-06b6d4?style=for-the-badge)](https://modelcontextprotocol.io)
-[![Coverage](https://img.shields.io/badge/coverage-90%25%2B-10b981?style=for-the-badge)](#testing--verification-matrix)
+[![MCP SDK](https://img.shields.io/badge/MCP_SDK-1.x-06b6d4?style=for-the-badge)](https://modelcontextprotocol.io/)
 
-[**Architecture**](#-architecture--execution-lifecycle) · [**Quick Start**](#-quick-start) · [**Schema Bridge**](#-multi-ecosystem-schema-bridge) · [**Security Model**](#-security-model--threat-analysis) · [**Feature Matrix**](#-feature-matrix--differentiation) · [**Configuration**](#-complete-configuration-reference) · [**Troubleshooting**](#-troubleshooting-matrix)
+[Getting started](#-getting-started) · [How it works](#-how-it-works) · [Security notes](#-security-notes) · [Configuration](#️-configuration) · [Development](#-development)
 
 </div>
 
 ---
 
-> [!CAUTION]
-> **Zero-Trust Defaults Are Enforced at Runtime.**
-> 1. `read_only=True` by default — only `GET` routes are eligible for exposure.
-> 2. Discovery is **deny-by-default** — `discover()` and `run()` refuse to expose routes unless an explicit `include=[...]` allowlist or `expose_all=True` is provided.
-> 3. Mutating routes require `read_only=False` **and** fail closed if `require_mutation_confirmation=True` without an approving `confirm_mutations` hook.
+## What it does
 
----
+`flask-mcp-native` is a small Flask extension built on the official MCP Python SDK. It can:
 
-## 📖 Table of Contents
+- Discover non-static Flask URL rules and register them as MCP tools.
+- Use Flask URL converter types such as `<int:user_id>` for tool argument types.
+- Pass a JSON `body` argument to routes using `POST`, `PUT`, or `PATCH`.
+- Register ordinary Python functions as tools with `@mcp.tool`.
+- Run the MCP server over stdio.
 
-1. [Why `flask-mcp-native` Exists](#-why-flask-mcp-native-exists)
-2. [Feature Matrix & Differentiation](#-feature-matrix--differentiation)
-3. [Architecture & Execution Lifecycle](#-architecture--execution-lifecycle)
-4. [Installation & Extras](#-installation--extras)
-5. [Quick Start (Production-Safe Baseline)](#-quick-start-production-safe-baseline)
-6. [Multi-Ecosystem Schema Bridge](#-multi-ecosystem-schema-bridge)
-7. [Blueprint-Native Namespacing & Glob Engine](#-blueprint-native-namespacing--glob-engine)
-8. [Ambient Agent Context Propagation (`flask.g`)](#-ambient-agent-context-propagation-flaskg)
-9. [Token-Aware Output Budgeting & Truncation Semantics](#-token-aware-output-budgeting--truncation-semantics)
-10. [Declarative Policy Engine](#-declarative-policy-engine)
-11. [Composite Tools, Sagas & Dry-Run Execution](#-composite-tools-sagas--dry-run-execution)
-12. [Tool Contracts (Pre/Postconditions & Output Validation)](#-tool-contracts-prepostconditions--output-validation)
-13. [Observability: OpenTelemetry & Structured SIEM Audit Logs](#-observability-opentelemetry--structured-siem-audit-logs)
-14. [Distributed Safeguards (Redis Adapter)](#-distributed-safeguards-redis-adapter)
-15. [Security Model & Threat Analysis](#-security-model--threat-analysis)
-16. [Complete Configuration Reference](#-complete-configuration-reference)
-17. [CallContext Hook Specification](#-callcontext-hook-specification)
-18. [Performance Engineering & Concurrency Model](#-performance-engineering--concurrency-model)
-19. [Deployment Playbooks](#-deployment-playbooks)
-20. [Production Readiness Checklist](#-production-readiness-checklist)
-21. [Migration Guide (0.1.x → 0.2.x → 0.3.x → 1.0)](#-migration-guide-01x--02x--03x--10)
-22. [Limitations & Explicit Non-Goals](#-limitations--explicit-non-goals)
-23. [Troubleshooting Matrix](#-troubleshooting-matrix)
-24. [Testing & Verification Matrix](#-testing--verification-matrix)
-25. [Contributing & Specialist Roles (Data / Perf / Security)](#-contributing--specialist-roles)
-26. [License & Citation](#-license--citation)
+The package is intentionally lightweight. It does not currently provide route allowlists, authorization hooks, response policies, rate limiting, schema-provider integrations, or HTTP transport.
 
----
+## 🚀 Getting started
 
-## 🎯 Why `flask-mcp-native` Exists
+### Install
 
-The Model Context Protocol (MCP) standardized how AI agents invoke external tools. FastAPI gained early adoption via `fastapi-mcp`. Flask — which powers massive production codebases, internal platforms, ML dashboards, and legacy monoliths — had no native bridge.
+```bash
+pip install flask-mcp-native
+```
 
-You had three bad options:
+Requires Python 3.10 or later.
 
-| Option | Cost | Risk |
-| :--- | :--- | :--- |
-| **Rewrite in FastAPI** | Days to months | Regressions across middleware, auth, sessions, extensions |
-| **Hand-roll an MCP wrapper** | Ongoing maintenance | Schema drift, duplicated auth, ad-hoc security holes |
-| **No agent access** | Product stagnation | Tools inaccessible to agentic workflows |
+### Create a Flask MCP server
 
-`flask-mcp-native` takes the fourth path: **execute routes through Flask's own `test_client()` lifecycle**, preserve your `before_request`, sessions, `current_user`, Blueprints, and error handlers, and enforce zero-trust controls before Flask is ever touched.
+```python
+from flask import Flask, request
+from flask_mcp_native import FlaskMCP
 
-### Ruthless Positioning (Read Before Choosing)
+app = Flask(__name__)
+mcp = FlaskMCP(app, name="orders-service")
 
-- **Use `flask-mcp-native` if:** You own a Flask app (or WSGI stack) and need MCP tool exposure without rewriting your application, plus stricter security defaults than `fastapi-mcp`.
-- **Use `fastapi-mcp` if:** You are greenfield on FastAPI/ASGI, need native `Depends()` OAuth 2 passthrough today, or require high-concurrency HTTP MCP transport out of the box.
-- **Do not use either if:** You need multi-tenant public internet MCP hosting without an infrastructure auth layer.
 
----
+@app.get("/hello/<name>")
+def hello(name: str):
+    """Say hello to someone."""
+    return {"message": f"Hello, {name}!"}
 
-## 📊 Feature Matrix & Differentiation
 
-Status legend: ✅ Stable & Tested · 🧪 Beta · 🚧 Roadmap
+@app.post("/add")
+def add():
+    """Add two numbers supplied in a JSON body."""
+    data = request.get_json(silent=True) or {}
+    return {"result": data["a"] + data["b"]}
 
-| Capability | `fastapi-mcp` | `flask-mcp-native` | Status |
-| :--- | :---: | :---: | :---: |
-| Flask `app.url_map` route discovery | ❌ | ✅ | ✅ |
-| Full Flask middleware stack via `test_client()` | ❌ | ✅ | ✅ |
-| Multi-ecosystem schema bridge (`Smorest`, `RESTX`, `Marshmallow`, `Pydantic`, hints, docstrings) | ❌ (FastAPI/Pydantic only) | ✅ | 🧪 |
-| Blueprint-native hierarchical tool namespacing (`users.get_user`) | ❌ (flat tags) | ✅ | 🧪 |
-| Glob allowlist/exclude (`include=["users.*"]`, `exclude=["admin.*"]`) | ❌ | ✅ | ✅ |
-| Ambient header → `flask.g` context propagation | ❌ | ✅ | 🧪 |
-| Deny-by-default route exposure | ❌ | ✅ | ✅ |
-| `read_only=True` default (GET-only) | ❌ | ✅ | ✅ |
-| Fail-closed mutation confirmation gate | ❌ | ✅ | ✅ |
-| Per-call `authorize` / `rate_limiter` / `confirm_mutations` hooks | Partial (`Depends`) | ✅ | ✅ |
-| Token-aware response budgeting (`tiktoken`) | ❌ | ✅ | 🧪 |
-| Declarative response Policy Engine (PII redaction, array caps, secret rejection) | ❌ | ✅ | 🧪 |
-| Composite multi-route tools with `dry_run` & compensating rollback | ❌ | ✅ | 🧪 |
-| Runtime Tool Contracts (pre/postconditions + output schema check) | ❌ | ✅ | 🧪 |
-| OpenTelemetry spans + SIEM JSON audit log | ❌ | ✅ | 🧪 |
-| Distributed Redis rate-limiter / state adapter | ❌ | ✅ | 🧪 |
-| Blinker signal hot-reload of tool registry | ❌ | ✅ | 🧪 |
-| Native `Depends()` / OAuth 2 passthrough | ✅ | ❌ (bring Flask auth) | — |
-| HTTP / SSE transport | ✅ | 🚧 (SDK passthrough only) | 🚧 |
-| stdio transport | ✅ | ✅ | ✅ |
 
----
+@mcp.tool
+def multiply(a: float, b: float) -> float:
+    """Multiply two numbers."""
+    return a * b
 
-## 🏗️ Architecture & Execution Lifecycle
 
-```mermaid
-flowchart TD
-    A["MCP Client (Claude Desktop / Cursor / Cline)"] -->|JSON-RPC over stdio| B["MCP Transport Layer"]
-    B --> C{"Tool Registered? & Allowlisted?"}
-    C -- No --> E1["Reject: UnknownTool / NotInAllowlist"]
-    C -- Yes --> D["1. Schema & Argument Coercion"]
-    D --> F["2. Hook: authorize(ctx)"]
-    F -- False / Raises --> E2["Deny: Unauthorized (Fail-Closed)"]
-    F -- True --> G["3. Hook: rate_limiter / rate_limit_per_minute"]
-    G -- Exceeded --> E3["Deny: RateLimitExceeded"]
-    G -- Allowed --> H{"Mutating Method & require_mutation_confirmation?"}
-    H -- Yes --> I["4. Hook: confirm_mutations(ctx)"]
-    I -- False / Raises --> E4["Deny: MutationNotConfirmed (Fail-Closed)"]
-    I -- True --> J["5. Context Prop & Payload Build (body > form > data)"]
-    H -- No --> J
-    J --> K["6. Flask test_client().open() under per-process lock"]
-    K --> L["Flask Stack: before_request → auth → session → route → error handlers"]
-    L --> M["7. Output Contract Verification (if configured)"]
-    M -- Violation --> E5["Fail: ContractViolation"]
-    M -- Pass --> N["8. Policy Engine (Redact / Cap / Strip / Reject Secret)"]
-    N --> O["9. Token & Byte Budgeting (max_response_tokens / max_response_bytes)"]
-    O --> P["10. Telemetry Span + Audit Log Event"]
-    P --> Q["MCP Tool Result returned to Client"]
+if __name__ == "__main__":
+    mcp.run()  # stdio transport
+```
+
+Route discovery is lazy by default: define your Flask routes, then `run()` discovers them before starting the MCP server. You can also call `mcp.discover()` to trigger discovery explicitly.
+
+### Configure an MCP client
+
+Add the Python application to your MCP client's server configuration. The exact configuration-file location depends on the client.
+
+```json
+{
+  "mcpServers": {
+    "orders-service": {
+      "command": "python",
+      "args": ["/absolute/path/to/app.py"],
+      "env": {
+        "PYTHONUNBUFFERED": "1"
+      }
+    }
+  }
+}
+```
+
+For stdio transport, keep standard output reserved for MCP messages. Send application logs to standard error rather than using `print()` or stdout logging.
+
+## 🔍 How it works
+
+When discovery runs, the extension walks `app.url_map`, skips Flask's `static` endpoint, and registers the associated view functions with the MCP server. URL converter types are translated to Python argument annotations where supported. For `POST`, `PUT`, and `PATCH` routes, the generated tool accepts an optional dictionary argument named `body`.
+
+You can add standalone tools with either decorator form:
+
+```python
+@mcp.tool
+def square(value: int) -> int:
+    """Return the square of a number."""
+    return value * value
+
+
+@mcp.tool(name="greet", description="Greet a person.")
+def greeting(name: str) -> str:
+    return f"Hello, {name}!"
+```
+
+## 🔐 Security and execution notes
+
+Review these limitations before exposing an application to an MCP client:
+
+- **Discovery is broad.** Auto-discovery registers non-static routes; there is no built-in `include`/`exclude` allowlist or per-tool authorization hook.
+- **Views are called directly.** The extension creates a Flask request context and calls the view function. It does not dispatch through Flask's full HTTP request lifecycle, so hooks such as `before_request` and `after_request`, normal URL dispatch, and error handlers should not be assumed to run.
+- **No mutation gate is built in.** Routes selected for tool registration do not get an authorization or confirmation check from this package.
+- **stdio is the supported transport.** The package does not provide an HTTP/SSE server or network authentication layer.
+
+Run the server only with clients and processes you trust, and do not rely on Flask request hooks as the access-control boundary for these tool calls. Add and verify appropriate controls in your application before exposing sensitive operations.
+
+## ⚙️ Configuration
+
+```python
+FlaskMCP(app=None, name=None, auto_discover=True)
+```
+
+| Argument | Default | Description |
+| --- | --- | --- |
+| `app` | `None` | Flask application to associate with the extension. |
+| `name` | `"flask-mcp-native"` | Name advertised by the MCP server. |
+| `auto_discover` | `True` | Automatically discover routes when `run()` starts. |
+
+Use the application-factory pattern with `init_app`:
+
+```python
+mcp = FlaskMCP()
+
+def create_app():
+    app = Flask(__name__)
+    mcp.init_app(app)
+
+    @app.get("/health")
+    def health():
+        return {"status": "ok"}
+
+    return app
+```
+
+`mcp.run(transport="stdio", **kwargs)` starts the underlying MCP server and forwards additional keyword arguments to the MCP SDK.
+
+## 🧪 Development
+
+Clone the repository and install it with the development dependency:
+
+```bash
+git clone https://github.com/nazil561/flask-mcp-native.git
+cd flask-mcp-native
+pip install -e ".[dev]"
+pytest -q
+```
+
+The current test suite covers route discovery and typed URL parameters.
+
+## 📄 License
+
+Apache-2.0. See [LICENSE](LICENSE).
+
+<div align="center">
+
+**A lightweight MCP bridge for existing Flask applications.**
+
+</div>
