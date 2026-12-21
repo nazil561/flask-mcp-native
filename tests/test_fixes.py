@@ -681,3 +681,385 @@ def test_typed_query_and_body_schema_inferred():
     tools = _tools(mcp)
     assert _call(tools["search"], limit=10, name="nazil") == {"limit": "10", "name": "nazil"}
     assert _call(tools["create"], body={"name": "a", "count": 1}) == {"name": "a", "count": 1}
+
+def test_namespace_blueprints_names_and_collision():
+    from flask import Blueprint
+    app = Flask(__name__)
+    bp = Blueprint("users", __name__)
+
+    @bp.route("/items", methods=["GET", "POST"])
+    def items():
+        return {"ok": True, "method": request.method}
+
+    app.register_blueprint(bp, url_prefix="/users")
+    mcp = FlaskMCP(app, auto_discover=False, read_only=False, expose_all=True, namespace_blueprints=True)
+    mcp.discover()
+    names = set(_tools(mcp).keys())
+    assert any(n.startswith("users.items") for n in names)
+    assert sum(1 for n in names if n.startswith("users.items")) == 2
+
+
+def test_glob_include_exclude_patterns():
+    from flask import Blueprint
+    app = Flask(__name__)
+    api = Blueprint("api", __name__)
+
+    @api.route("/users")
+    def users_list():
+        return []
+
+    @api.route("/admin")
+    def admin_list():
+        return []
+
+    app.register_blueprint(api)
+    mcp = FlaskMCP(app, auto_discover=False, include=["api.users*"], exclude=["api.admin*"])
+    mcp.discover()
+    names = set(_tools(mcp).keys())
+    assert any("users" in n for n in names)
+    assert not any("admin" in n for n in names)
+
+
+def test_schema_provider_explicit_type_hint():
+    app = Flask(__name__)
+    mcp = FlaskMCP(app, auto_discover=False, expose_all=True, schema_provider="type-hint")
+
+    @app.route("/s")
+    def s(limit: int = 1):
+        return {"limit": limit}
+
+    mcp.discover()
+    manifest = {t["name"]: t for t in mcp.describe()["tools"]}
+    props = manifest["s"].get("input_schema", {}).get("properties", {})
+    assert "limit" in props
+
+
+def test_otel_span_wrapper_is_noop_safe():
+    from flask_mcp_native.extension import _start_otel_span, _otel_span_wrapper
+    span = _start_otel_span("test.span", {"k": "v"})
+    wrapped = _otel_span_wrapper(span)
+    wrapped.set_attribute("a", 1)
+    wrapped.end()
+    assert wrapped is not None
+
+def test_context_propagation_maps_headers_to_g():
+    from flask import g
+
+    app = Flask(__name__)
+    mcp = FlaskMCP(
+        app,
+        auto_discover=False,
+        expose_all=True,
+        context_propagation={"g.mcp_agent": "X-MCP-Agent", "g.mcp_session": "X-MCP-Session"},
+    )
+
+    @app.route("/who")
+    def who():
+        return {"agent": getattr(g, "mcp_agent", None), "session": getattr(g, "mcp_session", None)}
+
+    mcp.discover()
+    res = _call(_tools(mcp)["who"], headers={"X-MCP-Agent": "claude", "X-MCP-Session": "s1"})
+    assert res == {"agent": "claude", "session": "s1"}
+
+def test_blinker_signal_refreshes_route_tools():
+    app = Flask("blinker-signal")
+    mcp = FlaskMCP(
+        app,
+        name="blinker-signal",
+        include=["signal_user", "signal_extra"],
+        hot_reload=True,
+    )
+
+    @app.get("/signal_user")
+    def signal_user():
+        return {"name": "A"}
+
+    mcp.discover()
+    before = {t["name"] for t in mcp.list_tools()}
+
+    @app.get("/signal_extra")
+    def signal_extra():
+        return {"extra": True}
+
+    mcp.notify_routes_changed()
+    after = {t["name"] for t in mcp.list_tools()}
+    assert "signal_user" in before
+    assert "signal_extra" not in before
+    assert "signal_extra" in after
+
+
+def test_hot_reload_discovers_new_routes():
+    app = Flask(__name__)
+    mcp = FlaskMCP(app, auto_discover=False, expose_all=True, hot_reload=True)
+
+    @app.route("/one")
+    def one():
+        return {"n": 1}
+
+    mcp.discover()
+    assert "one" in _tools(mcp)
+
+    @app.route("/two")
+    def two():
+        return {"n": 2}
+
+    # trigger before_request hook which checks url map signature
+    with app.test_client() as c:
+        c.get("/one")
+    assert "two" in _tools(mcp)
+    assert _call(_tools(mcp)["two"]) == {"n": 2}
+
+
+def test_custom_url_converter_is_typed_as_string_fallback():
+    from werkzeug.routing import BaseConverter
+
+    class UpperConverter(BaseConverter):
+        def to_python(self, value):
+            return value.upper()
+        def to_url(self, value):
+            return str(value)
+
+    app = Flask(__name__)
+    app.url_map.converters["upper"] = UpperConverter
+    mcp = FlaskMCP(app, auto_discover=False, expose_all=True)
+
+    @app.route("/u/<upper:name>")
+    def upper(name):
+        return {"name": name}
+
+    mcp.discover()
+    sig = inspect.signature(_fn(_tools(mcp)["upper"]))
+    assert sig.parameters["name"].annotation is str
+    # converter runs (uppercases) and tool call still succeeds
+    assert _call(_tools(mcp)["upper"], name="nazil") == {"name": "NAZIL"}
+
+
+def test_methodview_grouping_exposes_methods():
+    from flask.views import MethodView
+
+    app = Flask(__name__)
+
+    class Item(MethodView):
+        def get(self):
+            return {"method": "GET"}
+
+        def post(self):
+            return {"method": "POST"}
+
+    app.add_url_rule("/item", view_func=Item.as_view("item"))
+    mcp = FlaskMCP(app, auto_discover=False, expose_all=True, read_only=False)
+    mcp.discover()
+    tools = _tools(mcp)
+    assert "get_item" in tools
+    assert "post_item" in tools
+    assert _call(tools["get_item"]) == {"method": "GET"}
+    assert _call(tools["post_item"]) == {"method": "POST"}
+
+
+def test_wsgi_middleware_header_reaches_view():
+    class Middleware:
+        def __init__(self, app):
+            self.app = app
+
+        def __call__(self, environ, start_response):
+            environ["HTTP_X_MIDDLEWARE"] = "outer"
+            return self.app(environ, start_response)
+
+    app = Flask(__name__)
+    app.wsgi_app = Middleware(app.wsgi_app)
+    mcp = FlaskMCP(app, auto_discover=False, expose_all=True)
+
+    @app.route("/mw")
+    def mw():
+        return {"v": request.headers.get("X-MIDDLEWARE")}
+
+    mcp.discover()
+    assert _call(_tools(mcp)["mw"]) == {"v": "outer"}
+
+
+def test_policy_denies_by_tool_pattern():
+    app = Flask(__name__)
+    mcp = FlaskMCP(
+        app,
+        auto_discover=False,
+        expose_all=True,
+        policies=[{"tool": "secret", "deny": True, "message": "blocked"}],
+    )
+
+    @app.route("/secret")
+    def secret():
+        return {"never": True}
+
+    mcp.discover()
+    result = _call(_tools(mcp)["secret"])
+    assert result["status_code"] == 403
+    assert result["body"] == "blocked"
+
+
+def test_mock_fixtures_and_snapshot():
+    app = Flask(__name__)
+    mcp = FlaskMCP(
+        app,
+        auto_discover=False,
+        expose_all=True,
+        mode="mock",
+        fixtures={"ping": {"ok": "fixture"}},
+        record_calls=True,
+    )
+
+    @app.route("/ping")
+    def ping():
+        raise AssertionError("view must not run in mock mode")
+
+    mcp.discover()
+    assert _call(_tools(mcp)["ping"]) == {"ok": "fixture"}
+    snap = mcp.snapshot()
+    assert snap["mode"] == "mock"
+    assert snap["calls"]
+    assert snap["calls"][0]["source"] == "mock"
+    assert snap["calls"][0]["tool"] == "ping"
+
+
+def test_token_budget_per_tool():
+    app = Flask(__name__)
+    mcp = FlaskMCP(
+        app,
+        auto_discover=False,
+        expose_all=True,
+        token_budget_per_tool={"big": 10},
+        token_counter=lambda text: len(text),
+    )
+
+    @app.route("/big")
+    def big():
+        return {"data": "x" * 100}
+
+    mcp.discover()
+    result = _call(_tools(mcp)["big"])
+    assert result["status_code"] == 413
+    assert result["budget"] == 10
+    assert result["tokens"] > 10
+
+
+def test_audit_log_callable_receives_structured_event():
+    events = []
+    app = Flask(__name__)
+    mcp = FlaskMCP(app, auto_discover=False, expose_all=True, audit_log=events.append)
+
+    @app.route("/audited")
+    def audited():
+        return {"ok": True}
+
+    mcp.discover()
+    _call(_tools(mcp)["audited"])
+    assert events
+    assert events[-1]["tool"] == "audited"
+    assert events[-1]["status_code"] == 200
+    assert "duration_ms" in events[-1]
+
+
+def test_openapi_export_and_contract():
+    app = Flask(__name__)
+    mcp = FlaskMCP(
+        app,
+        auto_discover=False,
+        expose_all=True,
+        contracts={"user": {"sla_ms": 100}},
+    )
+
+    @app.route("/user/<int:uid>")
+    def user(uid):
+        return {"uid": uid}
+
+    mcp.discover()
+    doc = mcp.openapi(title="test")
+    assert doc["openapi"] == "3.0.3"
+    assert doc["info"]["title"] == "test"
+    assert "/user/{uid}" in doc["paths"]
+    assert doc["paths"]["/user/{uid}"]["get"]["parameters"][0]["name"] == "uid"
+    assert mcp.list_tools()[0]["contract"] == {"sla_ms": 100}
+
+
+def test_composite_tool_dry_run_and_rollback():
+    app = Flask(__name__)
+    mcp = FlaskMCP(app, auto_discover=False, expose_all=True)
+
+    @app.route("/a")
+    def a():
+        return {"a": 1}
+
+    @app.route("/b")
+    def b():
+        return {"b": 2}
+
+    mcp.discover()
+    mcp.compose("both", [{"tool": "a"}, {"tool": "b"}])
+    dry = _call(_tools(mcp)["both"], dry_run=True)
+    assert dry["dry_run"] is True
+    assert dry["steps"][0]["tool"] == "a"
+    real = _call(_tools(mcp)["both"])
+    assert real["ok"] is True
+    assert real["steps"][0]["result"] == {"a": 1}
+    assert real["steps"][1]["result"] == {"b": 2}
+
+
+def test_replay_recorded_call():
+    app = Flask(__name__)
+    mcp = FlaskMCP(app, auto_discover=False, expose_all=True, record_calls=True)
+
+    @app.route("/echo")
+    def echo():
+        return {"q": request.args.get("q")}
+
+    mcp.discover()
+    assert _call(_tools(mcp)["echo"], query={"q": "first"}) == {"q": "first"}
+    replayed = asyncio.run(mcp.replay(overrides={"query": {"q": "second"}}))
+    assert replayed == {"q": "second"}
+
+
+def test_smorest_schema_provider_reads_view_schema_attribute():
+    app = Flask(__name__)
+    mcp = FlaskMCP(
+        app,
+        auto_discover=False,
+        expose_all=True,
+        read_only=False,
+        schema_provider="smorest",
+    )
+
+    @app.route("/smorest", methods=["POST"])
+    def smorest_view(body):
+        return body
+
+    smorest_view.__schema__ = {
+        "type": "object",
+        "properties": {"name": {"type": "string"}},
+        "required": ["name"],
+    }
+    mcp.discover()
+    meta = next(t for t in mcp.list_tools() if t.get("endpoint") == "smorest_view")
+    assert meta["schema_provider"] == "smorest"
+    assert "name" in meta["input_schema"]["properties"]
+
+
+def test_restx_schema_provider_reads_apidoc_expect():
+    app = Flask(__name__)
+    mcp = FlaskMCP(
+        app,
+        auto_discover=False,
+        expose_all=True,
+        read_only=False,
+        schema_provider="restx",
+    )
+
+    @app.route("/restx", methods=["POST"])
+    def restx_view(body):
+        return body
+
+    restx_view.__apidoc__ = {
+        "expect": [{"type": "object", "properties": {"id": {"type": "integer"}}}]
+    }
+    mcp.discover()
+    meta = next(t for t in mcp.list_tools() if t.get("endpoint") == "restx_view")
+    assert meta["schema_provider"] == "restx"
+    assert "id" in meta["input_schema"]["properties"]

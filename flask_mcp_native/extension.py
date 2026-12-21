@@ -1,4 +1,4 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
 import asyncio
 import fnmatch
@@ -6,6 +6,7 @@ import importlib
 import inspect
 import json as _json
 import re
+import sys
 import threading
 import time
 from typing import Any, Callable, Type
@@ -13,79 +14,80 @@ from urllib.parse import quote
 
 from flask import Flask
 
-# OpenTelemetry tracing (optional – kept lazy so the library works without OTel)
-_OPentelemetryAvailable: bool = False
-_tracer: Any = None
-_tracer_provider: Any = None
+try:
+    from blinker import Namespace
+
+    _signal_namespace = Namespace()
+    routes_changed = _signal_namespace.signal("flask-mcp-routes-changed")
+except Exception:  # pragma: no cover - Blinker ships with Flask
+    _signal_namespace = None
+    routes_changed = None
+
+# OpenTelemetry tracing (optional - lazy, no-op when unavailable)
+_OTEL_AVAILABLE = False
+_otel_tracer = None
 
 
-def _init_otel() -> None:
-    global _OPentelemetryAvailable, _tracer, _tracer_provider
-    if _OPentelemetryAvailable:
+def _init_otel():
+    global _OTEL_AVAILABLE, _otel_tracer
+    if _OTEL_AVAILABLE or _otel_tracer is False:
         return
     try:
-        from opentelemetry import trace as _trace_module  # type: ignore
-        from opentelemetry.trace import TracerProvider, NonRecordingSpan  # type: ignore
-        _tracer_provider = TracerProvider()
-        _trace_module.set_tracer_provider(_tracer_provider)
-        _tracer = _tracer_provider.get_tracer(__name__)  # type: ignore
-        _OPentelemetryAvailable = True
+        from opentelemetry import trace as _trace  # type: ignore
+
+        _otel_tracer = _trace.get_tracer("flask_mcp_native")
+        _OTEL_AVAILABLE = True
     except Exception:
-        _OPentelemetryAvailable = False
+        _otel_tracer = False
+        _OTEL_AVAILABLE = False
 
 
-def _start_otel_span(name: str, attributes: dict[str, Any] | None = None) -> Any:
-    """Start an OpenTelemetry span for a tool call. Returns the span for later use."""
-    if not _OPentelemetryAvailable:
-        return _DUMMY_SPAN
-    try:
-        span = _tracer.start_span(name, attributes=attributes)
-        # Set as current span so it can be ended later
-        _trace_module.set_current_span(span)
-        return span
-    except Exception:
-        return _DUMMY_SPAN
+class _Span:
+    """No-op span (wraps a real OTel span when active)."""
 
-
-class _DummySpan:
-    """Fall span when OTel is not available."""
-    def __enter__(self):
-        return self
-    def __exit__(self, *args):
-        pass
-    def set_attribute(self, key, value):
-        pass
-    def end(self):
-        pass
-
-
-_DUMMY_SPAN = _DummySpan()
-
-
-class _OtelSpan:
-    """Wrapper around an OpenTelemetry span with automatic attribute setting."""
-    def __init__(self, span: Any, tracer: Any) -> None:
+    def __init__(self, span=None):
         self._span = span
-        self._tracer = tracer
 
-    def set_attribute(self, key: str, value: Any) -> None:
+    def set_attribute(self, key, value):
+        if self._span is None:
+            return
         try:
             self._span.set_attribute(key, value)
         except Exception:
             pass
 
-    def end(self) -> None:
+    def end(self):
+        if self._span is None:
+            return
         try:
             self._span.end()
         except Exception:
             pass
+        finally:
+            self._span = None
 
 
-def _otel_span_wrapper(span: Any) -> _OtelSpan | _DummySpan:
-    """Wrap an OTel span for easy attribute setting."""
-    if span is _DUMMY_SPAN or span is None:
+_DUMMY_SPAN = _Span(None)
+
+
+def _start_otel_span(name, attributes=None):
+    """Start an OpenTelemetry span for a tool call. No-op when unavailable."""
+    _init_otel()
+    if not _OTEL_AVAILABLE or not _otel_tracer or _otel_tracer is False:
         return _DUMMY_SPAN
-    return _OtelSpan(span, _tracer)  # type: ignore[arg-type]
+    try:
+        return _Span(_otel_tracer.start_span(name, attributes=attributes or {}))
+    except Exception:
+        return _DUMMY_SPAN
+
+
+def _otel_span_wrapper(span):
+    """Compatibility wrapper; _start_otel_span already returns a _Span."""
+    if isinstance(span, _Span):
+        return span
+    if span is None:
+        return _DUMMY_SPAN
+    return _Span(span)
 
 # Optional ecosystem imports – kept lazy so the library works without them
 _PYDANTIC_AVAILABLE = False
@@ -206,6 +208,34 @@ class PydanticSchemaProvider(SchemaProvider):
         return schema
 
 
+def _marshmallow_schema_from(model_class: Any) -> dict[str, Any]:
+    """Build a small JSON Schema object from a Marshmallow Schema class."""
+    schema: dict[str, Any] = {"type": "object", "properties": {}}
+    required: list[str] = []
+    for field_name, field_desc in getattr(model_class, "declared_fields", {}).items():
+        json_type = "string"
+        if _MARSHMALLOW_AVAILABLE:
+            if isinstance(field_desc, fields.Integer):
+                json_type = "integer"
+            elif isinstance(field_desc, fields.Float):
+                json_type = "number"
+            elif isinstance(field_desc, fields.Boolean):
+                json_type = "boolean"
+            elif isinstance(field_desc, (fields.List, fields.Tuple)):
+                json_type = "array"
+            elif isinstance(field_desc, fields.Dict):
+                json_type = "object"
+        schema["properties"][field_name] = {
+            "type": json_type,
+            "field": type(field_desc).__name__,
+        }
+        if getattr(field_desc, "required", False):
+            required.append(field_name)
+    if required:
+        schema["required"] = required
+    return schema
+
+
 class MarshmallowSchemaProvider(SchemaProvider):
     """Infers JSON Schema from Marshmallow Schema annotations."""
 
@@ -262,18 +292,56 @@ class MarshmallowSchemaProvider(SchemaProvider):
                         break
         if model_class is None:
             return None
-        # Build a basic schema from the Marshmallow Schema fields
-        schema: dict[str, Any] = {"type": "object", "properties": {}}
-        required: list[str] = []
-        for field_name, field_desc in model_class.declared_fields.items():
-            schema["properties"][field_name] = {
-                "type": getattr(field_desc, "data_key", field_name),
-            }
-            if getattr(field_desc, "required", False):
-                required.append(field_name)
-        if required:
-            schema["required"] = required
-        return schema
+        return _marshmallow_schema_from(model_class)
+
+
+class SmorestSchemaProvider(MarshmallowSchemaProvider):
+    """Infers JSON Schema from flask-smorest view schema attributes."""
+
+    name = "smorest"
+
+    def detect(self, view: Any) -> bool:
+        if getattr(view, "__schema__", None) is not None or getattr(view, "schema", None) is not None:
+            return True
+        return bool(_SMORREST_AVAILABLE and super().detect(view))
+
+    def schema(self, view: Any, arg_names: list[str]) -> dict[str, Any] | None:
+        candidate = getattr(view, "__schema__", None) or getattr(view, "schema", None)
+        if candidate is None:
+            return super().schema(view, arg_names)
+        if isinstance(candidate, dict):
+            return candidate
+        if _MARSHMALLOW_AVAILABLE and isinstance(candidate, type) and issubclass(candidate, Schema):
+            return _marshmallow_schema_from(candidate)
+        if hasattr(candidate, "declared_fields"):
+            return _marshmallow_schema_from(candidate)
+        return None
+
+
+class RestxSchemaProvider(SchemaProvider):
+    """Infers JSON Schema from flask-restx `__apidoc__['expect']` metadata."""
+
+    name = "restx"
+
+    def detect(self, view: Any) -> bool:
+        apidoc = getattr(view, "__apidoc__", None)
+        return bool(isinstance(apidoc, dict) and apidoc.get("expect"))
+
+    def schema(self, view: Any, arg_names: list[str]) -> dict[str, Any] | None:
+        apidoc = getattr(view, "__apidoc__", None)
+        expected = apidoc.get("expect") if isinstance(apidoc, dict) else None
+        if not expected:
+            return None
+        item = expected[0] if isinstance(expected, (list, tuple)) else expected
+        if isinstance(item, dict):
+            return _json_safe(item)
+        for attr in ("schema", "model", "__schema__"):
+            candidate = getattr(item, attr, None)
+            if isinstance(candidate, dict):
+                return _json_safe(candidate)
+            if hasattr(candidate, "declared_fields"):
+                return _marshmallow_schema_from(candidate)
+        return None
 
 
 class DocstringSchemaProvider(SchemaProvider):
@@ -329,17 +397,26 @@ class TypeHintSchemaProvider(SchemaProvider):
         query_params, body_param = _view_param_schema(view, arg_names)
         schema: dict[str, Any] = {"type": "object", "properties": {}}
         # Add query params
+        type_map = {
+            "int": "integer",
+            "float": "number",
+            "bool": "boolean",
+            "str": "string",
+            "bytes": "string",
+            "list": "array",
+            "dict": "object",
+        }
         for p in query_params:
             ann = p.annotation
             if ann is inspect._empty:
                 ann = Any
-            ann_name = getattr(ann, "__name__", str(ann)).replace("typing.", "")
-            schema["properties"][p.name] = {"type": ann_name}
+            ann_name = getattr(ann, "__name__", str(ann)).replace("typing.", "").lower()
+            schema["properties"][p.name] = {"type": type_map.get(ann_name, ann_name)}
         # Add body param if present
         if body_param is not None:
             body_annotation = _normalize_annotation(body_param.annotation)
-            ann_name = getattr(body_annotation, "__name__", str(body_annotation)).replace("typing.", "")
-            schema["properties"]["body"] = {"type": ann_name if ann_name != "any" else None}
+            ann_name = getattr(body_annotation, "__name__", str(body_annotation)).replace("typing.", "").lower()
+            schema["properties"]["body"] = {"type": type_map.get(ann_name, ann_name) if ann_name != "any" else "object"}
         if schema["properties"]:
             return schema
         return None
@@ -357,6 +434,8 @@ def _auto_detect_provider(view: Any, arg_names: list[str]) -> SchemaProvider | N
     providers: list[SchemaProvider] = [
         PydanticSchemaProvider(),
         MarshmallowSchemaProvider(),
+        SmorestSchemaProvider(),
+        RestxSchemaProvider(),
         DocstringSchemaProvider(),
         TypeHintSchemaProvider(),
     ]
@@ -493,6 +572,17 @@ class FlaskMCP:
         rate_limiter: Callable[[dict[str, Any]], bool] | None = None,
         namespace_blueprints: bool = False,
         schema_provider: str | None = "auto",
+        context_propagation: dict[str, str] | None = None,
+        hot_reload: bool = False,
+        max_response_tokens: int | None = None,
+        token_counter: Callable[[str], int] | None = None,
+        token_budget_per_tool: dict[str, int] | None = None,
+        policies: list[dict[str, Any]] | None = None,
+        audit_log: bool | Callable[[dict[str, Any]], None] = False,
+        mode: str = "live",
+        fixtures: dict[str, Any] | None = None,
+        record_calls: bool = False,
+        contracts: dict[str, dict[str, Any]] | None = None,
 ):
         """Expose Flask routes as MCP tools.
 
@@ -541,6 +631,23 @@ class FlaskMCP:
         self._schema_provider = (schema_provider or "auto").lower()
         if self._schema_provider not in {"auto", "pydantic", "marshmallow", "smorest", "restx", "docstring", "type-hint"}:
             raise ValueError("schema_provider must be one of: auto, pydantic, marshmallow, smorest, restx, docstring, type-hint")
+        self._context_propagation = dict(context_propagation or {})
+        self._hot_reload = bool(hot_reload)
+        self._hot_reload_lock = threading.Lock()
+        self._url_map_sig: tuple | None = None
+        self._max_response_tokens = max_response_tokens
+        self._token_counter = token_counter or (lambda text: max(1, len(text) // 4))
+        self._token_budget_per_tool = dict(token_budget_per_tool or {})
+        self._policies = list(policies or [])
+        self._audit_log = audit_log
+        self._mode = (mode or "live").lower()
+        if self._mode not in {"live", "mock"}:
+            raise ValueError("mode must be 'live' or 'mock'")
+        self._fixtures = dict(fixtures or {})
+        self._record_calls = bool(record_calls)
+        self._call_log: list[dict[str, Any]] = []
+        self._call_log_lock = threading.Lock()
+        self._contracts = dict(contracts or {})
         if app is not None:
             self.init_app(app, auto_discover=auto_discover)
 
@@ -563,6 +670,170 @@ class FlaskMCP:
         if not hasattr(app, "extensions"):
             app.extensions = {}
         app.extensions["flask_mcp_native"] = self
+        if self._context_propagation:
+            self._install_context_propagation(app)
+        if self._hot_reload:
+            self._install_hot_reload(app)
+
+    def _install_context_propagation(self, app: Flask) -> None:
+        mapping = dict(self._context_propagation)
+
+        @app.before_request
+        def _flask_mcp_context_propagation():
+            from flask import g, request
+            for target, header_name in mapping.items():
+                value = request.headers.get(header_name)
+                attr = target[2:] if target.startswith("g.") else target
+                setattr(g, attr, value)
+
+    def _url_map_signature(self, app: Flask) -> tuple:
+        sig = []
+        for rule in sorted(app.url_map.iter_rules(), key=lambda r: (str(r), sorted((r.methods or set()) - {"HEAD", "OPTIONS"}))):
+            methods = tuple(sorted((rule.methods or set()) - {"HEAD", "OPTIONS"}))
+            sig.append((rule.endpoint, str(rule), methods))
+        return tuple(sig)
+
+    def _refresh_route_tools(self, app: Flask | None = None) -> None:
+        app = app or self.app
+        if app is None:
+            return
+        with self._hot_reload_lock:
+            self._url_map_sig = self._url_map_signature(app)
+            self._clear_route_tools()
+            self._discover_routes()
+            self._discovered = True
+
+    def _install_hot_reload(self, app: Flask) -> None:
+        self._url_map_sig = self._url_map_signature(app)
+        if routes_changed is not None:
+            try:
+                routes_changed.connect(lambda sender, **kwargs: self._refresh_route_tools(app), sender=app, weak=False)
+            except Exception:
+                pass
+
+        @app.before_request
+        def _flask_mcp_hot_reload():
+            with self._hot_reload_lock:
+                current = self._url_map_signature(app)
+                if current != self._url_map_sig:
+                    self._url_map_sig = current
+                    self._clear_route_tools()
+                    self._discover_routes()
+                    self._discovered = True
+
+    def notify_routes_changed(self) -> None:
+        """Emit a Blinker signal and refresh route tools immediately."""
+        self._refresh_route_tools()
+        if routes_changed is not None:
+            try:
+                routes_changed.send(self, app=self.app)
+            except Exception:
+                pass
+
+    def _evaluate_policies(self, ctx: dict[str, Any]) -> dict[str, Any] | None:
+        """Return an error dict when a policy denies the call, else None."""
+        tool = str(ctx.get("tool", ""))
+        method = str(ctx.get("method", ""))
+        for index, policy in enumerate(self._policies):
+            if not isinstance(policy, dict):
+                continue
+            name_pattern = policy.get("tool", policy.get("tool_name"))
+            if name_pattern is not None and not fnmatch.fnmatch(tool, str(name_pattern)):
+                continue
+            method_pattern = policy.get("method")
+            if method_pattern is not None and not fnmatch.fnmatch(method, str(method_pattern)):
+                continue
+            when = policy.get("when")
+            if callable(when):
+                try:
+                    if not bool(when(dict(ctx))):
+                        continue
+                except Exception as e:
+                    return {
+                        "error": True,
+                        "status_code": 400,
+                        "body": f"Policy error: {e}",
+                        "policy_index": index,
+                    }
+            action = policy.get("action")
+            if action is None:
+                if "deny" in policy:
+                    action = "deny" if policy["deny"] else "allow"
+                elif "allow" in policy:
+                    action = "allow" if policy["allow"] else "deny"
+                else:
+                    action = "deny"
+            action = str(action).lower()
+            if action == "allow":
+                return None
+            if action == "deny":
+                return {
+                    "error": True,
+                    "status_code": 403,
+                    "body": policy.get("message") or "Blocked by policy",
+                    "policy_index": index,
+                }
+        return None
+
+    def _mock_result(self, ctx: dict[str, Any]) -> tuple[bool, Any]:
+        """Return (handled, result) for mock mode."""
+        tool = ctx.get("tool")
+        endpoint = ctx.get("endpoint")
+        if tool in self._fixtures:
+            fixture = self._fixtures[tool]
+        elif endpoint in self._fixtures:
+            fixture = self._fixtures[endpoint]
+        else:
+            return True, {
+                "error": True,
+                "status_code": 404,
+                "body": f"No mock fixture for tool {tool}",
+            }
+        if callable(fixture):
+            try:
+                return True, fixture(dict(ctx))
+            except Exception as e:
+                return True, {
+                    "error": True,
+                    "status_code": 500,
+                    "body": f"Mock fixture error: {e}",
+                }
+        try:
+            return True, _json.loads(_json.dumps(fixture))
+        except Exception:
+            return True, fixture
+
+    def _emit_audit(self, entry: dict[str, Any]) -> None:
+        if not self._audit_log:
+            return
+        try:
+            if callable(self._audit_log):
+                self._audit_log(dict(entry))
+            else:
+                print(_json.dumps(entry, sort_keys=True, default=str), file=sys.stderr, flush=True)
+        except Exception:
+            pass
+
+    def _record_call(self, entry: dict[str, Any]) -> None:
+        if not self._record_calls:
+            return
+        with self._call_log_lock:
+            self._call_log.append(dict(entry))
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._call_log_lock:
+            calls = list(self._call_log)
+        return {
+            "version": 1,
+            "mode": self._mode,
+            "package_version": self._package_version(),
+            "tools": self.list_tools(),
+            "calls": calls,
+        }
+
+    def clear_call_log(self) -> None:
+        with self._call_log_lock:
+            self._call_log.clear()
 
     def _clear_route_tools(self) -> None:
         """Remove route-derived tools; keep tools registered manually via @mcp.tool."""
@@ -705,8 +976,8 @@ class FlaskMCP:
         tool_name = base_name
         if tool_name in self._registered_names:
             if self._namespace_blueprints:
-                # for namespaced, try appending a suffix to disambiguate
-                tool_name = f"{base_name}_{i}" if len(methods) != 1 else f"{rule.endpoint}_{i}"
+                # for namespaced, disambiguate with method then numeric suffix
+                tool_name = f"{rule.endpoint}_{method.lower()}"
             else:
                 tool_name = _sanitize_name(method.lower(), rule.endpoint)
         if tool_name in self._registered_names:
@@ -776,66 +1047,62 @@ class FlaskMCP:
 
         # Infer JSON Schema via pluggable schema provider
         input_schema: dict[str, Any] | None = None
-        provider_used: str = "type-hint"  # default fallback
+        provider_used: str = "type-hint"
 
         if self._schema_provider == "auto":
-            # Try each provider in order of preference.
-            # Import classes from the extension module directly.
-            _providers: list[tuple[str, Any]] = []
-            # Dynamically find schema provider classes in this module's namespace
-            import sys
-            mod = sys.modules[__name__]
-            for attr in dir(mod):
-                if attr.startswith(("Pydantic", "Marshmallow", "Docstring", "TypeHint")) and attr.endswith("SchemaProvider"):
-                    _providers.append((attr, getattr(mod, attr)))
-            # Sort by preference order and try each
-            for name, cls in _providers:
-                provider = cls()
-                if provider.detect(view):
-                    input_schema = provider.schema(view, arg_names)
-                    provider_used = name
-                    break
-            # If no specialist provider matched, fall back to type-hint inference
-            # (_view_param_schema is a module-level function, already available)
+            # Try providers in preference order (deterministic).
+            for pname, pcls in (
+                ("pydantic", PydanticSchemaProvider),
+                ("marshmallow", MarshmallowSchemaProvider),
+                ("smorest", SmorestSchemaProvider),
+                ("restx", RestxSchemaProvider),
+                ("docstring", DocstringSchemaProvider),
+                ("type-hint", TypeHintSchemaProvider),
+            ):
+                provider = pcls()
+                try:
+                    if provider.detect(view):
+                        result = provider.schema(view, arg_names)
+                        if result is not None:
+                            input_schema = result
+                            provider_used = pname
+                            break
+                except Exception:
+                    continue
+            # Fallback: infer from type hints / query+body params
             if input_schema is None:
                 query_params, body_param = _view_param_schema(view, arg_names)
                 schema: dict[str, Any] = {"type": "object", "properties": {}}
                 for p in query_params:
-                    ann = p.annotation
-                    if ann is inspect._empty:
-                        ann = Any
+                    ann = p.annotation if p.annotation is not inspect._empty else Any
                     ann_name = getattr(ann, "__name__", str(ann)).replace("typing.", "")
                     schema["properties"][p.name] = {"type": ann_name}
                 if body_param is not None:
                     body_annotation = _normalize_annotation(body_param.annotation)
                     ann_name = getattr(body_annotation, "__name__", str(body_annotation)).replace("typing.", "")
-                    schema["properties"]["body"] = {"type": ann_name if ann_name != "any" else None}
+                    schema["properties"]["body"] = {"type": ann_name if ann_name != "any" else "object"}
                 if schema["properties"]:
                     input_schema = schema
                     provider_used = "type-hint"
 
         elif self._schema_provider in ("pydantic", "marshmallow", "smorest", "restx", "docstring", "type-hint"):
-            # Dynamically find and instantiate the requested provider class
-            import sys
-            mod = sys.modules[__name__]
-            cls_name = self._schema_provider.replace("-", "").replace("_", "")  # "type-hint" -> "typehint"
-            # Map the schema_provider name to the actual class name
             class_map = {
-                "pydantic": "PydanticSchemaProvider",
-                "marshmallow": "MarshmallowSchemaProvider",
-                "smorest": "SmorestSchemaProvider",
-                "restx": "RestxSchemaProvider",
-                "docstring": "DocstringSchemaProvider",
-                "type-hint": "TypeHintSchemaProvider",
+                "pydantic": PydanticSchemaProvider,
+                "marshmallow": MarshmallowSchemaProvider,
+                "smorest": SmorestSchemaProvider,
+                "restx": RestxSchemaProvider,
+                "docstring": DocstringSchemaProvider,
+                "type-hint": TypeHintSchemaProvider,
             }
             target_cls = class_map.get(self._schema_provider)
-            if target_cls:
-                target_cls_obj = getattr(mod, target_cls, None)
-                if target_cls_obj is not None:
-                    provider = target_cls_obj()
+            if target_cls is not None:
+                provider = target_cls()
+                try:
                     if provider.detect(view):
                         input_schema = provider.schema(view, arg_names)
                         provider_used = self._schema_provider
+                except Exception:
+                    input_schema = None
 
         # Merge schemas if we have existing parameters
         if input_schema is not None and "properties" in input_schema:
@@ -857,6 +1124,7 @@ class FlaskMCP:
                 headers: dict[str, str] | None = None,
                 data: Any = None,
             ) -> Any:
+                t0 = time.monotonic()
                 path = _build_path(rule_str, path_kwargs) if arg_names else rule_str
                 qs = query or {}
 
@@ -892,16 +1160,68 @@ class FlaskMCP:
                     "headers": headers,
                 }
 
+                def finish(out: Any, *, status_code: int | None = None, error: bool = False, source: str = "live") -> Any:
+                    serialized = out if isinstance(out, str) else _json.dumps(out, ensure_ascii=False, default=str)
+                    tokens = int(self._token_counter(serialized))
+                    limit = self._token_budget_per_tool.get(tool_name_for_ctx, self._max_response_tokens)
+                    if limit is not None and tokens > int(limit):
+                        out = {
+                            "error": True,
+                            "status_code": 413,
+                            "body": "Token budget exceeded",
+                            "tokens": tokens,
+                            "budget": int(limit),
+                            "source": source,
+                        }
+                        serialized = _json.dumps(out, ensure_ascii=False, default=str)
+                        tokens = int(self._token_counter(serialized))
+                        status_code = 413
+                        error = True
+                    if status_code is None:
+                        status_code = int(out.get("status_code", 200)) if isinstance(out, dict) else 200
+                    duration_ms = round((time.monotonic() - t0) * 1000, 3)
+                    entry = {
+                        "tool": tool_name_for_ctx,
+                        "method": m,
+                        "endpoint": rule.endpoint,
+                        "path": path,
+                        "status_code": status_code,
+                        "duration_ms": duration_ms,
+                        "tokens": tokens,
+                        "source": source,
+                        "error": bool(error),
+                        "call": {
+                            "path_kwargs": dict(path_kwargs),
+                            "query": dict(qs) if isinstance(qs, dict) else qs,
+                            "body": body,
+                            "form": dict(form) if isinstance(form, dict) else form,
+                            "data": data,
+                            "headers": dict(headers) if isinstance(headers, dict) else headers,
+                        },
+                    }
+                    otel_span.set_attribute("flask-mcp.duration_ms", duration_ms)
+                    otel_span.set_attribute("flask-mcp.response.tokens", tokens)
+                    if error:
+                        otel_span.set_attribute("flask-mcp.error", True)
+                    self._record_call(entry)
+                    self._emit_audit(entry)
+                    otel_span.end()
+                    return out
+
+                policy_error = self._evaluate_policies(ctx)
+                if policy_error is not None:
+                    return finish(policy_error, status_code=403, error=True)
+
                 # Rate limit (simple per-process per-minute window, or custom limiter).
                 if self._rate_limiter is not None:
                     try:
                         allowed_rl = bool(self._rate_limiter(ctx))
                     except Exception as e:
                         otel_span.set_attribute("flask-mcp.rate_limiter.error", str(e))
-                        return {"error": True, "status_code": 429, "body": f"Rate limiter error: {e}"}
+                        return finish({"error": True, "status_code": 429, "body": f"Rate limiter error: {e}"}, status_code=429, error=True)
                     if not allowed_rl:
                         otel_span.set_attribute("flask-mcp.rate_limiter.blocked", True)
-                        return {"error": True, "status_code": 429, "body": "Rate limit exceeded"}
+                        return finish({"error": True, "status_code": 429, "body": "Rate limit exceeded"}, status_code=429, error=True)
                 elif self._rate_limit_per_minute is not None:
                     limit = max(1, int(self._rate_limit_per_minute))
                     with self._rate_lock:
@@ -921,7 +1241,7 @@ class FlaskMCP:
                             over = self._rate_count > limit
                     if over:
                         otel_span.set_attribute("flask-mcp.rate_limiter.blocked", True)
-                        return {"error": True, "status_code": 429, "body": "Rate limit exceeded"}
+                        return finish({"error": True, "status_code": 429, "body": "Rate limit exceeded"}, status_code=429, error=True)
 
                 # Authorization hook.
                 if self._authorize is not None:
@@ -929,10 +1249,10 @@ class FlaskMCP:
                         allowed = bool(self._authorize(ctx))
                     except Exception as e:
                         otel_span.set_attribute("flask-mcp.authorize.error", str(e))
-                        return {"error": True, "status_code": 403, "body": f"Authorization error: {e}"}
+                        return finish({"error": True, "status_code": 403, "body": f"Authorization error: {e}"}, status_code=403, error=True)
                     if not allowed:
                         otel_span.set_attribute("flask-mcp.authorize.blocked", True)
-                        return {"error": True, "status_code": 403, "body": "Not authorized"}
+                        return finish({"error": True, "status_code": 403, "body": "Not authorized"}, status_code=403, error=True)
 
                 # Confirmation gate for mutating methods.
                 if m in ("POST", "PUT", "PATCH", "DELETE"):
@@ -941,13 +1261,20 @@ class FlaskMCP:
                             ok = bool(self._confirm_mutations(ctx))
                         except Exception as e:
                             otel_span.set_attribute("flask-mcp.confirm_mutations.error", str(e))
-                            return {"error": True, "status_code": 400, "body": f"Confirmation error: {e}"}
+                            return finish({"error": True, "status_code": 400, "body": f"Confirmation error: {e}"}, status_code=400, error=True)
                         if not ok:
                             otel_span.set_attribute("flask-mcp.confirm_mutations.blocked", True)
-                            return {"error": True, "status_code": 400, "body": "Mutation not confirmed"}
+                            return finish({"error": True, "status_code": 400, "body": "Mutation not confirmed"}, status_code=400, error=True)
                     elif self._require_mutation_confirmation:
                         otel_span.set_attribute("flask-mcp.mutation_confirmation.required", True)
-                        return {"error": True, "status_code": 400, "body": "Mutation confirmation required"}
+                        return finish({"error": True, "status_code": 400, "body": "Mutation confirmation required"}, status_code=400, error=True)
+
+                if self._mode == "mock":
+                    handled, mocked = self._mock_result(ctx)
+                    if handled:
+                        status = int(mocked.get("status_code", 200)) if isinstance(mocked, dict) else 200
+                        failed = bool(isinstance(mocked, dict) and mocked.get("error"))
+                        return finish(_json_safe(mocked), status_code=status, error=failed, source="mock")
 
                 req_kwargs: dict[str, Any] = {"method": m, "query_string": qs}
                 if body is not None:
@@ -970,15 +1297,15 @@ class FlaskMCP:
                     msg = str(e)
                     if "async" in msg.lower():
                         otel_span.set_attribute("flask-mcp.async.error", msg)
-                        return {
+                        return finish({
                             "error": True,
                             "status_code": 500,
                             "body": "Async Flask view requires Flask async support. Install with: pip install flask[async] (provides asgiref). Original: " + msg,
-                        }
-                    return {"error": True, "status_code": 500, "body": msg}
+                        }, status_code=500, error=True)
+                    return finish({"error": True, "status_code": 500, "body": msg}, status_code=500, error=True)
                 except Exception as e:
                     otel_span.set_attribute("flask-mcp.execution.error", str(e))
-                    return {"error": True, "status_code": 500, "body": f"Tool execution error: {e}"}
+                    return finish({"error": True, "status_code": 500, "body": f"Tool execution error: {e}"}, status_code=500, error=True)
 
                 # Record response status on span
                 otel_span.set_attribute("flask-mcp.status_code", status_code)
@@ -1011,8 +1338,7 @@ class FlaskMCP:
                     }
                     if truncated:
                         out["truncated"] = True
-                    otel_span.end()
-                    return out
+                    return finish(out, status_code=status_code, error=True)
 
                 # For successful responses, return parsed body directly (back-compat).
                 # If non-200 2xx or truncated, return structured so info is not lost.
@@ -1020,10 +1346,8 @@ class FlaskMCP:
                     out = {"status_code": status_code, "body": _json_safe(parsed)}
                     if truncated:
                         out["truncated"] = True
-                    otel_span.end()
-                    return out
-                otel_span.end()
-                return _json_safe(parsed)
+                    return finish(out, status_code=status_code)
+                return finish(_json_safe(parsed), status_code=200)
 
             return run
 
@@ -1068,8 +1392,10 @@ class FlaskMCP:
             "input_schema": input_schema,
             "schema_provider": provider_used,
         }
+        if tool_name in self._contracts:
+            self._tool_meta[tool_name]["contract"] = dict(self._contracts[tool_name])
 
-    def tool(self, fn: Any = None, *, name: str | None = None, description: str | None = None):
+    def tool(self, fn: Any = None, *, name: str | None = None, description: str | None = None, contract: dict[str, Any] | None = None):
         def decorator(func: Any) -> Any:
             tool_name = _sanitize_name(name or func.__name__)
             if tool_name in self._registered_names:
@@ -1089,6 +1415,8 @@ class FlaskMCP:
                     for p in inspect.signature(func).parameters.values()
                 },
             }
+            if contract is not None:
+                self._tool_meta[tool_name]["contract"] = dict(contract)
             return func
 
         return decorator(fn) if fn is not None else decorator
@@ -1114,10 +1442,121 @@ class FlaskMCP:
                 schema_fn = getattr(fn, "__input_schema__", None)
                 if isinstance(schema_fn, dict):
                     schema = schema_fn
-            if isinstance(schema, dict):
+            if isinstance(schema, dict) and meta.get("input_schema") is None:
                 meta["input_schema"] = schema
             out.append(meta)
         return out
+
+
+    def openapi(self, *, title: str = "flask-mcp-native", version: str | None = None) -> dict[str, Any]:
+        """Generate a minimal OpenAPI 3 description from discovered route tools."""
+        self._ensure_discovered()
+        paths: dict[str, dict[str, Any]] = {}
+        for meta in self.list_tools():
+            method = meta.get("method")
+            rule = meta.get("rule")
+            if not method or not rule:
+                continue
+            path = re.sub(r"<(?:[^:<>]+:)?([^<>]+)>", r"{\1}", str(rule))
+            path_vars = set(re.findall(r"\{([^}]+)\}", path))
+            parameters: list[dict[str, Any]] = []
+            for arg_name, annotation in (meta.get("parameters") or {}).items():
+                type_name = str(annotation)
+                schema_type = "integer" if "int" in type_name else ("number" if "float" in type_name else ("boolean" if "bool" in type_name else "string"))
+                if arg_name in path_vars:
+                    parameters.append({"name": arg_name, "in": "path", "required": True, "schema": {"type": schema_type}})
+                else:
+                    parameters.append({"name": arg_name, "in": "query", "required": False, "schema": {"type": schema_type}})
+            operation: dict[str, Any] = {
+                "operationId": meta.get("name"),
+                "summary": meta.get("description") or meta.get("name"),
+                "parameters": parameters,
+                "responses": {"200": {"description": "Successful response"}},
+            }
+            contract = meta.get("contract")
+            if contract:
+                operation["x-contract"] = contract
+            input_schema = meta.get("input_schema")
+            body_props = input_schema.get("properties", {}) if isinstance(input_schema, dict) else {}
+            if method.upper() in {"POST", "PUT", "PATCH"} and body_props:
+                operation["requestBody"] = {
+                    "required": bool(input_schema.get("required")),
+                    "content": {"application/json": {"schema": input_schema}},
+                }
+            paths.setdefault(path, {})[method.lower()] = operation
+        return {
+            "openapi": "3.0.3",
+            "info": {"title": title, "version": version or self._package_version()},
+            "paths": paths,
+        }
+
+    async def replay(self, index: int = -1, *, overrides: dict[str, Any] | None = None) -> Any:
+        """Replay a recorded tool call by index."""
+        with self._call_log_lock:
+            if not self._call_log:
+                raise RuntimeError("No recorded calls; pass record_calls=True")
+            entry = dict(self._call_log[index])
+        call = dict(entry.get("call") or {})
+        kwargs: dict[str, Any] = dict(call.get("path_kwargs") or {})
+        for key in ("query", "body", "form", "data", "headers"):
+            if call.get(key) is not None:
+                kwargs[key] = call[key]
+        if overrides:
+            kwargs.update(overrides)
+        tool_name = entry.get("tool")
+        tool = getattr(self._tool_manager, "_tools", {}).get(tool_name)
+        if tool is None:
+            raise RuntimeError(f"Recorded tool no longer registered: {tool_name}")
+        fn = getattr(tool, "fn", getattr(tool, "func", None))
+        if fn is None:
+            raise RuntimeError(f"Recorded tool has no callable: {tool_name}")
+        if inspect.iscoroutinefunction(fn):
+            return await fn(**kwargs)
+        return await asyncio.to_thread(fn, **kwargs)
+
+    def compose(self, name: str, steps: list[dict[str, Any]], *, description: str | None = None, rollback: list[Any] | None = None):
+        """Register a composite tool that runs steps with dry_run/rollback support."""
+        if not steps:
+            raise ValueError("compose() requires at least one step")
+
+        async def composed(**kwargs: Any) -> Any:
+            dry_run = bool(kwargs.get("dry_run", False))
+            overrides = {k: v for k, v in kwargs.items() if k != "dry_run"}
+            executed: list[dict[str, Any]] = []
+            try:
+                for index, step in enumerate(steps):
+                    if not isinstance(step, dict) or "tool" not in step:
+                        raise ValueError(f"Invalid step {index}: expected dict with 'tool'")
+                    tool_name = str(step["tool"])
+                    args = dict(step.get("args") or {})
+                    args.update(overrides)
+                    if dry_run:
+                        executed.append({"tool": tool_name, "args": args, "dry_run": True})
+                        continue
+                    tool = getattr(self._tool_manager, "_tools", {}).get(tool_name)
+                    if tool is None:
+                        raise RuntimeError(f"Unknown tool in composite step: {tool_name}")
+                    fn = getattr(tool, "fn", getattr(tool, "func", None))
+                    if fn is None:
+                        raise RuntimeError(f"Tool has no callable: {tool_name}")
+                    result = await fn(**args) if inspect.iscoroutinefunction(fn) else await asyncio.to_thread(fn, **args)
+                    executed.append({"tool": tool_name, "result": result})
+                return {"ok": True, "dry_run": dry_run, "steps": executed}
+            except Exception as e:
+                for handler in rollback or []:
+                    try:
+                        result = handler(executed) if not inspect.iscoroutinefunction(handler) else await handler(executed)
+                        if inspect.isawaitable(result):
+                            await result
+                    except Exception:
+                        pass
+                return {"error": True, "status_code": 500, "body": f"Composite tool failed: {e}", "steps": executed}
+
+        composed.__signature__ = inspect.Signature(  # type: ignore[attr-defined]
+            [inspect.Parameter("dry_run", inspect.Parameter.KEYWORD_ONLY, annotation=bool, default=False),
+             inspect.Parameter("kwargs", inspect.Parameter.VAR_KEYWORD, annotation=Any)]
+        )
+        return self.tool(composed, name=name, description=description, contract={"composite": True, "steps": steps})
 
     def describe(self) -> dict[str, Any]:
         self._ensure_discovered()
