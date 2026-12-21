@@ -1,110 +1,62 @@
-<svg xmlns="http://w3.org" viewBox="0 0 1280 640" width="1280" height="640" fill="none">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 1000" width="1000" height="1000" role="img" aria-label="flask-mcp-native logo">
+  <title>flask-mcp-native</title>
   <defs>
-    <!-- Emerald-to-Cyan gradient for the MCP bridge bar -->
-    <linearGradient id="mcpBridgeGrad" x1="205" y1="320" x2="438" y2="320" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#10B981" />
-      <stop offset="100%" stop-color="#06B6D4" />
+    <!-- Emerald to Cyan ribbon gradient -->
+    <linearGradient id="ribbonGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#12b886"/>
+      <stop offset="52%" stop-color="#0cb89a"/>
+      <stop offset="100%" stop-color="#06b6d4"/>
     </linearGradient>
 
-    <!-- Matching gradient for the 'mcp' wordmark accent -->
-    <linearGradient id="mcpTextGrad" x1="650" y1="295" x2="825" y2="295" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#10B981" />
-      <stop offset="100%" stop-color="#06B6D4" />
-    </linearGradient>
-
-    <style>
-      .wordmark {
-        font-family: 'Space Grotesk', 'Geist', 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
-        font-weight: 700;
-        font-size: 68px;
-        letter-spacing: -0.025em;
-      }
-      .subtitle {
-        font-family: 'JetBrains Mono', 'Geist Mono', 'Fira Code', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-        font-weight: 500;
-        font-size: 18px;
-        letter-spacing: 0.16em;
-      }
-    </style>
+    <!-- Clean knockout mask for stepped ribbon + cylinder hole -->
+    <mask id="knockoutDark">
+      <rect width="1000" height="1000" fill="#ffffff"/>
+      <!-- Cylinder inner ellipse hole -->
+      <ellipse cx="377" cy="343" rx="49" ry="16" transform="rotate(14 377 343)" fill="#000000"/>
+      <!-- Stepped ribbon channel pad (cuts white mark cleanly) -->
+      <polygon points="278,478 462,474 486,550 246,554" fill="#000000" stroke="#000000" stroke-width="22" stroke-linejoin="miter"/>
+      <polygon points="522,442 728,436 694,512 496,516" fill="#000000" stroke="#000000" stroke-width="22" stroke-linejoin="miter"/>
+      <polygon points="455,476 528,472 502,516 442,520" fill="#000000" stroke="#000000" stroke-width="16" stroke-linejoin="miter"/>
+    </mask>
   </defs>
 
-  <!-- GitHub Dark-Mode Background (#0D1117) with subtle rounded corners -->
-  <rect width="1280" height="640" rx="16" fill="#0D1117" />
+  <!-- Dark Obsidian Background (remove this rect if you want transparency) -->
+  <rect width="1000" height="1000" fill="#0b0f17"/>
 
-  <!-- ========================================================= -->
-  <!-- LEFT: 'f' + FLASK HORN EMBLEM                             -->
-  <!-- ========================================================= -->
-  <g transform="translate(88, 80) scale(0.48)">
-    <!-- 1. Sweeping 'f' Stem & Top Hook -->
-    <path
-      d="M 782 204
-         C 635 170, 505 245, 455 462
-         L 562 462
-         C 596 330, 668 286, 750 304
-         Z"
-      fill="#FFFFFF"
-    />
-    <path
-      d="M 488 522
-         C 455 622, 378 698, 250 704
-         L 218 800
-         C 402 820, 535 715, 594 522
-         Z"
-      fill="#FFFFFF"
-    />
+  <!-- White Monogram / Flask-F Mark -->
+  <g mask="url(#knockoutDark)" fill="#ffffff">
+    <!-- 1. Top-left tilted flask neck / cylinder -->
+    <path d="M 314 340
+             L 438 368
+             C 428 404, 413 438, 400 476
+             L 298 468
+             C 304 424, 308 380, 314 340 Z"/>
+    <ellipse cx="376" cy="343" rx="67" ry="27" transform="rotate(14 376 343)"/>
 
-    <!-- 2. Flask Powder Horn Rim & Upper Body -->
-    <path
-      fill-rule="evenodd"
-      clip-rule="evenodd"
-      d="M 308 326
-         C 314 294, 448 310, 444 356
-         C 442 375, 412 396, 396 460
-         L 295 460
-         C 305 390, 304 345, 308 326 Z
-         M 326 332
-         C 323 348, 422 365, 426 350
-         C 429 335, 329 316, 326 332 Z"
-      fill="#FFFFFF"
-    />
+    <!-- 2. Upper sweeping arch (top-right) -->
+    <path d="M 785 212
+             L 751 264
+             C 648 236, 558 316, 512 444
+             L 464 444
+             C 498 288, 610 174, 785 212 Z"/>
 
-    <!-- 3. Lower Horn Curve Joining the 'f' Stem -->
-    <path
-      d="M 304 540
-         C 324 606, 368 655, 426 680
-         L 458 616
-         C 424 598, 404 572, 395 540
-         Z"
-      fill="#FFFFFF"
-    />
-
-    <!-- 4. Intersecting Stepped MCP Bridge & Security Gate -->
-    <path
-      d="M 278 476
-         L 455 476
-         L 455 496
-         L 512 496
-         L 524 446
-         L 728 446
-         L 692 522
-         L 495 522
-         L 484 552
-         L 246 552
-         Z"
-      fill="url(#mcpBridgeGrad)"
-    />
+    <!-- 3. Lower merged body: inner hook + main stem + sweeping tail -->
+    <path d="M 312 552
+             L 415 552
+             L 424 594
+             C 442 576, 448 552, 448 552
+             L 556 516
+             C 542 628, 496 722, 404 774
+             C 350 804, 288 820, 220 816
+             L 252 756
+             C 304 758, 346 738, 378 702
+             C 392 686, 402 674, 408 662
+             C 368 636, 334 598, 312 552 Z"/>
   </g>
 
-  <!-- ========================================================= -->
-  <!-- RIGHT: WORDMARK & SUBTITLE                                -->
-  <!-- ========================================================= -->
-  <g transform="translate(500, 312)">
-    <text class="wordmark" x="0" y="0">
-      <tspan fill="#FFFFFF">flask</tspan><tspan fill="#484F58">-</tspan><tspan fill="url(#mcpTextGrad)">mcp</tspan><tspan fill="#484F58">-</tspan><tspan fill="#E6EDF3">native</tspan>
-    </text>
-
-    <text class="subtitle" x="3" y="46" fill="#8B949E">
-      ZERO-TRUST NATIVE MCP SERVER FOR FLASK
-    </text>
-  </g>
+  <!-- Stepped Emerald-Cyan Ribbon -->
+  <polygon points="278,478 462,474 486,550 246,554" fill="url(#ribbonGrad)"/>
+  <polygon points="522,442 728,436 694,512 496,516" fill="url(#ribbonGrad)"/>
+  <!-- Center step connector -->
+  <polygon points="456,478 522,474 500,512 446,516" fill="url(#ribbonGrad)"/>
 </svg>
