@@ -25,6 +25,9 @@
 - **stdio transport** via `mcp.run()`.
 - **Safety controls**: deny-by-default discovery, read-only default, allow/exclude lists, per-call auth hook, rate limiting, mutation confirmation, response size cap.
 - **MCP SDK compatibility**: MCP 1.x (`FastMCP`) and 2.x (`MCPServer`) in the supported dependency range (`mcp>=1.22,<3.0`).
+- **Flask-native discovery extras**: blueprint namespacing, glob include/exclude, MethodView grouping, custom URL converters, WSGI middleware awareness, and route-map hot reload via Blinker signal or signature check.
+- **Multi-ecosystem schemas**: Pydantic, Marshmallow, flask-smorest, flask-restx, docstrings, and type hints.
+- **Operational tooling**: policy engine, tool contracts, token budgets, structured audit log, mock mode, fixtures, replay, snapshots, OpenAPI 3 export, and composite tools.
 
 ---
 
@@ -262,6 +265,41 @@ Implementation details:
 - Large responses are truncated to `max_response_bytes`.
 
 ---
+
+## Advanced capabilities (implemented in this working tree)
+
+These are implemented and covered by tests locally; they are not yet released in PyPI `0.2.4`.
+
+```python
+from flask_mcp_native import FlaskMCP, SmorestSchemaProvider, RestxSchemaProvider
+
+mcp = FlaskMCP(
+    app,
+    name="advanced",
+    include=["get_user", "create_user"],
+    read_only=False,
+    namespace_blueprints=True,
+    hot_reload=True,
+    context_propagation={"X-Actor": "g.actor"},
+    max_response_tokens=8000,
+    token_budget_per_tool=2000,
+    policies=[{"tool": "secret", "allow": False}],
+    contracts={"get_user": {"input_schema": {"type": "object"}}},
+    audit_log=lambda event: print(event),
+    mode="live",  # or "mock"
+    fixtures={"get_user": {"id": 1, "name": "Ada"}},
+    record_calls=True,
+)
+```
+
+- `context_propagation` maps selected request headers into `flask.g`.
+- `hot_reload=True` refreshes route tools when the URL map changes; call `mcp.notify_routes_changed()` to emit the Blinker signal `flask-mcp-routes-changed` after dynamic registration.
+- `namespace_blueprints=True` prefixes tool names with the owning Flask blueprint.
+- `SmorestSchemaProvider` reads `view_schema`; `RestxSchemaProvider` reads `@api.expect(...)`.
+- `@mcp.tool(..., contract={...})` attaches a contract; `mcp.openapi()` exports a minimal OpenAPI 3 document.
+- `mcp.compose(...)` registers a composite tool with `dry_run` and optional `rollback`.
+- `mcp.replay(index=-1, overrides={...})` replays a recorded call from `mcp.snapshot()`.
+- `audit_log` receives structured events with `tool`, `method`, `endpoint`, `path`, `status_code`, `duration_ms`, `tokens`, `source`, and `error`.
 
 ## Limitations / status
 

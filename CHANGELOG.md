@@ -2,6 +2,25 @@
 
 All notable changes to this project are documented in this file.
 
+## Unreleased
+
+### Added
+- Blueprint-native namespacing, glob include/exclude, MethodView grouping, custom URL converter support, WSGI middleware awareness, and route-map hot reload with a Blinker `flask-mcp-routes-changed` signal.
+- Agent context propagation from selected headers into `flask.g`.
+- Multi-ecosystem schema providers: `PydanticSchemaProvider`, `MarshmallowSchemaProvider`, `SmorestSchemaProvider`, `RestxSchemaProvider`, `DocstringSchemaProvider`, and `TypeHintSchemaProvider`.
+- Composite tools, tool contracts, policy engine, per-tool token budgets, structured audit log, mock mode with fixtures, replay, snapshots, and OpenAPI 3 export.
+- Brand assets: `logo.svg` and `docs/banner.svg`.
+
+### Fixed
+- Removed UTF-8 BOM from the core extension module.
+- Replaced the broken OpenTelemetry stub with no-op-safe span handling.
+- Fixed undefined-name collision in namespaced tool naming.
+- Made schema-provider selection deterministic and stopped generated schemas from overwriting provider-derived schemas.
+- Corrected Marshmallow and Python type-hint schema types.
+
+### Tests
+- 58 tests passing locally.
+
 ## 0.2.4 - 2026-12-14
 
 ### Fixed
