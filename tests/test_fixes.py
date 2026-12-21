@@ -647,7 +647,7 @@ def test_describe_returns_manifest():
 
 
 def test_typed_query_and_body_schema_inferred():
-    from typing import TypedDict
+    from typing_extensions import TypedDict
 
     class Item(TypedDict):
         name: str
