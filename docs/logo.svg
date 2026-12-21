@@ -1,48 +1,86 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="920" height="180" viewBox="0 0 920 180" role="img" aria-label="flask-mcp-native logo">
+<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<!--
+  flask-mcp-native — Professional Logo
+  Bold solid Erlenmeyer flask with gradient body, glowing liquid,
+  MCP network hub inside, and a subtle highlight.
+  Reads as "Flask" at 16px, reads as "MCP network" at 128px.
+-->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="flask-mcp-native logo">
+  <title>flask-mcp-native</title>
   <defs>
-    <linearGradient id="ink" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#60A5FA"/>
-      <stop offset="55%" stop-color="#818CF8"/>
-      <stop offset="100%" stop-color="#C084FC"/>
+    <!-- Flask body gradient: deep indigo → vibrant purple → fuchsia -->
+    <linearGradient id="fmnBody" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#0ea5e9"/>
+      <stop offset="50%" stop-color="#6366f1"/>
+      <stop offset="100%" stop-color="#a855f7"/>
     </linearGradient>
-    <linearGradient id="glass" x1="0%" y1="0%" x2="0%" y2="100%">
-      <stop offset="0%" stop-color="#93C5FD" stop-opacity="0.55"/>
-      <stop offset="100%" stop-color="#7C3AED" stop-opacity="0.85"/>
+
+    <!-- Liquid gradient: electric purple → soft lavender -->
+    <linearGradient id="fmnLiquid" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#7c3aed"/>
+      <stop offset="100%" stop-color="#c084fc"/>
     </linearGradient>
-    <filter id="soft" x="-10%" y="-20%" width="130%" height="160%">
-      <feDropShadow dx="0" dy="6" stdDeviation="6" flood-color="#000000" flood-opacity="0.35"/>
+
+    <!-- Subtle gloss highlight over the flask body -->
+    <linearGradient id="fmnGloss" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.45"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0"/>
+    </linearGradient>
+
+    <!-- Hub glow: soft center radial for the MCP nodes -->
+    <radialGradient id="fmnHubGlow" cx="50%" cy="50%" r="60%">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="1"/>
+      <stop offset="40%" stop-color="#c4b5fd" stop-opacity="0.6"/>
+      <stop offset="100%" stop-color="#c4b5fd" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Drop shadow filter for the entire logo -->
+    <filter id="fmnShadow" x="-20%" y="-20%" width="140%" height="140%">
+      <feDropShadow dx="0" dy="3" stdDeviation="3" flood-color="#000000" flood-opacity="0.3"/>
     </filter>
   </defs>
 
-  <rect x="0" y="0" width="920" height="180" rx="24" fill="#0B1220"/>
-  <rect x="1" y="1" width="918" height="178" rx="23" fill="none" stroke="#1E293B"/>
+  <!-- Subtle outer glow behind the flask -->
+  <circle cx="64" cy="70" r="52" fill="#6366f1" opacity="0.07"/>
 
-  <!-- mark: flask + MCP nodes -->
-  <g transform="translate(48 34)" filter="url(#soft)">
-    <path d="M44 10 H72 V28 L98 90 Q106 110 84 110 H32 Q10 110 18 90 L44 28 Z"
-          fill="none" stroke="url(#ink)" stroke-width="6" stroke-linejoin="round" stroke-linecap="round"/>
-    <line x1="38" y1="10" x2="78" y2="10" stroke="url(#ink)" stroke-width="6" stroke-linecap="round"/>
-    <path d="M24 78 H92 L98 90 Q106 110 84 110 H32 Q10 110 18 90 Z" fill="url(#glass)"/>
-    <line x1="46" y1="92" x2="58" y2="76" stroke="#F8FAFC" stroke-width="2.6" stroke-linecap="round"/>
-    <line x1="70" y1="92" x2="58" y2="76" stroke="#F8FAFC" stroke-width="2.6" stroke-linecap="round"/>
-    <line x1="46" y1="92" x2="70" y2="92" stroke="#F8FAFC" stroke-width="2.6" stroke-linecap="round"/>
-    <circle cx="58" cy="76" r="5.5" fill="#F8FAFC"/>
-    <circle cx="46" cy="92" r="5.5" fill="#F8FAFC"/>
-    <circle cx="70" cy="92" r="5.5" fill="#F8FAFC"/>
-  </g>
+  <!-- Flask neck rim (metal ring) -->
+  <rect x="51" y="6" width="26" height="9" rx="3" fill="url(#fmnBody)"/>
+  <rect x="51" y="6" width="26" height="3" rx="1.5" fill="url(#fmnGloss)"/>
 
-  <!-- wordmark -->
-  <g font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif">
-    <text x="190" y="82" font-size="60" font-weight="800" letter-spacing="-1.8" fill="#F8FAFC">flask</text>
-    <text x="332" y="82" font-size="60" font-weight="800" letter-spacing="-1.2" fill="url(#ink)">-mcp-</text>
-    <text x="494" y="82" font-size="60" font-weight="700" font-style="italic" letter-spacing="-1.0" fill="#E2E8F0">native</text>
-    <text x="192" y="122" font-size="18" font-weight="600" letter-spacing="4" fill="#94A3B8">FLASK ROUTES  →  MCP TOOLS</text>
-  </g>
+  <!-- Flask body (Erlenmeyer silhouette) -->
+  <path d="M56 13 L72 13 L72 38 L102 100 Q108 116 90 116 L38 116 Q20 116 26 100 L56 38 Z"
+        fill="url(#fmnBody)" filter="url(#fmnShadow)"/>
 
-  <!-- badge -->
-  <g transform="translate(742 58)">
-    <rect x="0" y="0" rx="14" width="126" height="34" fill="#111827" stroke="#334155"/>
-    <circle cx="18" cy="17" r="4" fill="#22C55E"/>
-    <text x="32" y="22" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" fill="#CBD5E1">stdio MCP</text>
-  </g>
+  <!-- Glass highlight on the left curve of the body -->
+  <path d="M60 42 L44 98 Q43 102 46 104 L48 104 Q45 102 46 98 L62 44 Z"
+        fill="#ffffff" opacity="0.16"/>
+
+  <!-- Liquid (bottom third of the flask) -->
+  <path d="M29 88 L99 88 L102 100 Q108 116 90 116 L38 116 Q20 116 26 100 Z"
+        fill="url(#fmnLiquid)"/>
+
+  <!-- Liquid surface highlight stripe -->
+  <ellipse cx="64" cy="88" rx="38" ry="3" fill="#e9d5ff" opacity="0.8"/>
+
+  <!-- MCP network hub inside the liquid base -->
+  <!-- Vertical connection lines -->
+  <line x1="44" y1="104" x2="64" y2="88"
+        stroke="#ffffff" stroke-width="2.5" stroke-linecap="round" opacity="0.95"/>
+  <line x1="84" y1="104" x2="64" y2="88"
+        stroke="#ffffff" stroke-width="2.5" stroke-linecap="round" opacity="0.95"/>
+  <line x1="44" y1="104" x2="84" y2="104"
+        stroke="#ffffff" stroke-width="2.5" stroke-linecap="round" opacity="0.95"/>
+
+  <!-- Central hub glow -->
+  <circle cx="64" cy="88" r="12" fill="url(#fmnHubGlow)"/>
+
+  <!-- Node accent dots on the hub -->
+  <circle cx="64" cy="88" r="5" fill="#ffffff"/>
+  <circle cx="44" cy="104" r="4" fill="#ffffff"/>
+  <circle cx="84" cy="104" r="4" fill="#ffffff"/>
+  <circle cx="64" cy="88" r="2" fill="#a855f7"/>
+
+  <!-- Bottom node cluster suggesting network extension -->
+  <circle cx="34" cy="110" r="3" fill="#ffffff"/>
+  <circle cx="94" cy="110" r="3" fill="#ffffff"/>
 </svg>
