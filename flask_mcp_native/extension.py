@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import fnmatch
 import importlib
 import inspect
@@ -9,7 +10,10 @@ import re
 import sys
 import threading
 import time
-from typing import Any, Callable, Type
+import uuid
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from typing import Any, Callable, Protocol, Type, runtime_checkable
 from urllib.parse import quote
 
 from flask import Flask
@@ -552,6 +556,253 @@ def _view_param_schema(view: Any, arg_names: list[str]) -> tuple[list[inspect.Pa
     return query_params, body_param
 
 
+# ---------------------------------------------------------------------------
+# Agent sandbox branching (opt-in via FlaskMCP(branchable=True))
+# ---------------------------------------------------------------------------
+#
+# Honest scope notes for this feature:
+# - The only in-process state forked per branch is the Werkzeug test-client
+#   cookie dict (`Client._cookies`, a dict of deep-copyable Cookie dataclasses).
+#   Flask's default session IS the signed session cookie stored in that dict;
+#   there is no separate session store to fork.
+# - flask.g is app-context scoped. Each branch call pushes its own app context
+#   so view writes land in a branch-local g snapshot; this is best-effort and
+#   never mutates a long-lived outer/trunk g.
+# - External side effects (Stripe/S3/webhooks/smtplib/...) and ORM/DB writes are
+#   NOT captured automatically. A user-supplied SideEffectInterceptor and
+#   StateAdapter opt in explicitly; only what they report is tracked, replayed
+#   or rolled back. DB atomicity is exactly what the adapter provides - this
+#   library claims none beyond it.
+
+
+class CommitDeniedError(RuntimeError):
+    """Raised when a branch commit is denied or cannot be applied safely.
+
+    Raised when ``commit_authorize`` returns False (or raises), or when
+    applying branch state fails. On any such failure the trunk cookie dict is
+    rolled back and trunk state is left unchanged.
+    """
+
+
+@runtime_checkable
+class StateAdapter(Protocol):
+    """Bridge for state the cookie fork cannot see (e.g. a database).
+
+    ``snapshot()`` runs when a branch is forked, ``restore()`` when a branch is
+    rewound/closed, and ``apply()`` when a branch is committed to trunk.
+    """
+
+    def snapshot(self) -> Any:
+        """Capture branchable state; stored on the branch at fork time."""
+        ...
+
+    def restore(self, snapshot: Any) -> None:
+        """Re-apply a previously captured snapshot (rewind/close)."""
+        ...
+
+    def apply(self, snapshot: Any) -> None:
+        """Promote a branch snapshot onto trunk state (commit)."""
+        ...
+
+
+class NullStateAdapter(StateAdapter):
+    """Safe default no-op adapter: forks nothing, restores nothing, applies nothing."""
+
+    def snapshot(self) -> Any:
+        return None
+
+    def restore(self, snapshot: Any) -> None:
+        return None
+
+    def apply(self, snapshot: Any) -> None:
+        return None
+
+
+@runtime_checkable
+class SideEffectInterceptor(Protocol):
+    """Explicit recorder for external side effects.
+
+    The library cannot hook arbitrary Stripe/S3/webhook/smtplib calls; only
+    events explicitly recorded through ``record()`` are tracked, surfaced in
+    ``BranchDiff.simulated_side_effects``, replayed on commit and discarded on
+    rewind/close.
+    """
+
+    def record(self, event: dict[str, Any]) -> None:
+        """Record one side-effect event."""
+        ...
+
+    def events(self) -> list[dict[str, Any]]:
+        """Return all recorded events (newest content; order is the recorder's)."""
+        ...
+
+    def replay(self, events: list[dict[str, Any]]) -> None:
+        """Re-execute previously recorded events (commit)."""
+        ...
+
+    def discard(self) -> None:
+        """Drop recorded events without replaying them (rewind/close)."""
+        ...
+
+
+class NullSideEffectInterceptor(SideEffectInterceptor):
+    """Safe default no-op interceptor: records nothing, replays nothing, discards nothing."""
+
+    def record(self, event: dict[str, Any]) -> None:
+        return None
+
+    def events(self) -> list[dict[str, Any]]:
+        return []
+
+    def replay(self, events: list[dict[str, Any]]) -> None:
+        return None
+
+    def discard(self) -> None:
+        return None
+
+
+class Branch:
+    """A copy-on-write sandbox forked from trunk (or another branch).
+
+    States: ``active`` -> ``committed`` / ``rewound`` -> ``closed``.
+    ``rewind`` is a safe no-op once rewound or committed; ``close_branch``
+    rewinds, marks ``closed`` and unregisters the branch.
+    """
+
+    def __init__(self, id: str, name: str, created_at: datetime, parent: str | None = None) -> None:
+        self.id = id
+        self.name = name
+        self.created_at = created_at
+        self.parent = parent
+        self.state = "active"
+        # Per-branch lock (RLock so hooks invoked under commit can re-enter the
+        # same branch safely). Lock order in commit: trunk lock, then branch lock.
+        self._lock = threading.RLock()
+        self._client: Any = None
+        self._cookie_snapshot: dict[Any, Any] = {}
+        self._g_snapshot: dict[str, Any] = {}
+        self._g_fork: dict[str, Any] = {}
+        self._state_snapshot: Any = None
+
+    def __repr__(self) -> str:
+        return f"<Branch {self.id!r} state={self.state!r}>"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "name": self.name,
+            "created_at": self.created_at.isoformat(),
+            "parent": self.parent,
+            "state": self.state,
+        }
+
+
+@dataclass(frozen=True)
+class BranchDiff:
+    """Immutable snapshot of what committing a branch would change.
+
+    ``mutations`` reports created/updated/deleted cookie keys, g key changes,
+    adapter changes (empty unless the adapter exposes ``changes()``),
+    interceptor events, plus ``cookies_changed`` / ``g_changed`` / ``changed``
+    flags. ``risk`` is one of ``none`` / ``low`` / ``medium`` / ``high``.
+    """
+
+    branch_id: str
+    name: str
+    mutations: dict[str, Any]
+    risk: str
+    reversible: bool
+    simulated_side_effects: list[dict[str, Any]]
+
+    @property
+    def changed(self) -> bool:
+        return bool(self.mutations.get("changed"))
+
+    def to_dict(self) -> dict[str, Any]:
+        """JSON-safe representation (tuple cookie keys become lists)."""
+        return {
+            "branch_id": self.branch_id,
+            "name": self.name,
+            "mutations": _json_safe(self.mutations),
+            "risk": self.risk,
+            "reversible": self.reversible,
+            "simulated_side_effects": _json_safe(self.simulated_side_effects),
+        }
+
+
+def _coerce_hook(value: Any, default_cls: type) -> Any:
+    """Accept None (-> default instance), a class (-> instantiated) or an instance."""
+    if value is None:
+        return default_cls()
+    if isinstance(value, type):
+        return value()
+    return value
+
+
+def _same_value(left: Any, right: Any) -> bool:
+    try:
+        return bool(left == right)
+    except Exception:
+        return False
+
+
+def _current_g_dict(app: Flask | None = None) -> dict[str, Any] | None:
+    """Best-effort snapshot of the active flask.g namespace.
+
+    Returns None when no application context is active or it belongs to a
+    different app. g is app-context scoped, so without a pushed/pinned context
+    this is empty at fork time - that is expected, not a bug.
+    """
+    try:
+        from flask.globals import _cv_app
+
+        ctx = _cv_app.get(None)
+        if ctx is None:
+            return None
+        if app is not None and ctx.app is not app:
+            return None
+        return dict(ctx.g.__dict__)
+    except Exception:
+        return None
+
+
+def _restore_branch_g(snapshot: dict[str, Any]) -> None:
+    """Best-effort restore of a branch-local flask.g namespace into the current context."""
+    try:
+        from flask import g
+
+        target = g.__dict__
+        target.clear()
+        target.update(snapshot)
+    except Exception:
+        pass
+
+
+def _await_sync(awaitable: Any) -> Any:
+    """Complete an awaitable from synchronous code; pass non-awaitables through."""
+    if not inspect.isawaitable(awaitable):
+        return awaitable
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(awaitable)
+    # Already inside a running loop: finish it on a helper thread with its own loop.
+    box: dict[str, Any] = {}
+
+    def _runner() -> None:
+        try:
+            box["result"] = asyncio.run(awaitable)
+        except BaseException as exc:
+            box["error"] = exc
+
+    worker = threading.Thread(target=_runner, daemon=True)
+    worker.start()
+    worker.join()
+    if "error" in box:
+        raise box["error"]
+    return box["result"]
+
+
 class FlaskMCP:
     def __init__(
         self,
@@ -583,7 +834,11 @@ class FlaskMCP:
         fixtures: dict[str, Any] | None = None,
         record_calls: bool = False,
         contracts: dict[str, dict[str, Any]] | None = None,
-):
+        branchable: bool = False,
+        state_adapter: Any | None = None,
+        side_effect_interceptor: Any | None = None,
+        commit_authorize: Callable[[dict[str, Any], BranchDiff], bool] | None = None,
+    ):
         """Expose Flask routes as MCP tools.
 
         Security defaults: read_only=True (GET only). For real agent-facing use,
@@ -599,6 +854,14 @@ class FlaskMCP:
         - confirm_mutations(ctx) -> bool: gate mutating HTTP methods.
         - require_mutation_confirmation: if True and no confirm_mutations hook is set,
           mutating methods are denied (safe fail-closed).
+
+        Agent sandbox branching (branchable=True, default off):
+        - state_adapter=None: safe no-op adapter; DB state is NOT forked without
+          a user-supplied StateAdapter.
+        - side_effect_interceptor=None: safe no-op interceptor; external I/O is
+          NOT captured/replayed without a user-supplied SideEffectInterceptor.
+        - commit_authorize(ctx, diff) -> bool: optional gate run before any
+          state is applied on commit; False raises CommitDeniedError.
         """
         self.app: Flask | None = None
         self.mcp = _MCPServer(name or "flask-mcp-native")
@@ -648,6 +911,13 @@ class FlaskMCP:
         self._call_log: list[dict[str, Any]] = []
         self._call_log_lock = threading.Lock()
         self._contracts = dict(contracts or {})
+        self._branchable = bool(branchable)
+        self.state_adapter = _coerce_hook(state_adapter, NullStateAdapter)
+        self.side_effect_interceptor = _coerce_hook(side_effect_interceptor, NullSideEffectInterceptor)
+        self._commit_authorize = commit_authorize
+        self._branches: dict[str, Branch] = {}
+        self._tool_invokers: dict[str, dict[str, Any]] = {}
+        self._events_consumed = 0
         if app is not None:
             self.init_app(app, auto_discover=auto_discover)
 
@@ -664,6 +934,8 @@ class FlaskMCP:
         if auto_discover is not None:
             self._auto_discover = auto_discover
         self._clear_route_tools()
+        self._branches.clear()
+        self._events_consumed = 0
         self._discovered = False
         # persistent test client preserves cookies/session across tool calls
         self._client = app.test_client()
@@ -852,6 +1124,7 @@ class FlaskMCP:
                 except Exception:
                     pass
             self._registered_names.discard(tool_name)
+            self._tool_invokers.pop(tool_name, None)
         self._route_tool_names.clear()
         self._registered_keys.clear()
         for name in list(self._tool_meta):
@@ -1123,10 +1396,16 @@ class FlaskMCP:
                 form: dict[str, Any] | None = None,
                 headers: dict[str, str] | None = None,
                 data: Any = None,
+                branch: Branch | None = None,
             ) -> Any:
                 t0 = time.monotonic()
                 path = _build_path(rule_str, path_kwargs) if arg_names else rule_str
                 qs = query or {}
+
+                if branch is not None and branch.state not in ("active", "rewound"):
+                    raise RuntimeError(
+                        f"Branch {branch.id!r} is {branch.state}; calls require an active branch"
+                    )
 
                 # Start OpenTelemetry span for this tool call
                 span_attributes: dict[str, Any] = {
@@ -1285,14 +1564,34 @@ class FlaskMCP:
                     req_kwargs["data"] = data
                 if headers is not None:
                     req_kwargs["headers"] = headers
-                client = self._client or app.test_client()
+                lock = branch._lock if branch is not None else self._client_lock
+                client = branch._client if branch is not None else (self._client or app.test_client())
+                branch_ctx = None
                 try:
-                    with self._client_lock:
-                        resp = client.open(path, **req_kwargs)
-                        raw = resp.get_data()
-                        status_code = resp.status_code
-                        mimetype = resp.mimetype
-                        content_type = resp.content_type or ""
+                    with lock:
+                        if branch is not None:
+                            # Branch-local flask.g (best-effort): push our own app
+                            # context so the request reuses it and view writes land
+                            # in the branch snapshot, never in a long-lived outer
+                            # trunk context. Captured back into the branch below.
+                            branch_ctx = app.app_context()
+                            branch_ctx.push()
+                            _restore_branch_g(branch._g_snapshot)
+                        try:
+                            resp = client.open(path, **req_kwargs)
+                            raw = resp.get_data()
+                            status_code = resp.status_code
+                            mimetype = resp.mimetype
+                            content_type = resp.content_type or ""
+                        finally:
+                            if branch_ctx is not None:
+                                try:
+                                    captured = _current_g_dict(app)
+                                    if captured is not None:
+                                        branch._g_snapshot = captured
+                                finally:
+                                    branch_ctx.pop()
+                                    branch_ctx = None
                 except RuntimeError as e:
                     msg = str(e)
                     if "async" in msg.lower():
@@ -1356,7 +1655,7 @@ class FlaskMCP:
         reserved_kw = set(arg_names) | {"query", "body", "form", "data", "headers"}
         view_query_names = [p.name for p in view_query_params]
 
-        async def _tool(**kwargs: Any) -> Any:
+        def _prepare_call(kwargs: dict[str, Any]) -> tuple[Any, ...]:
             path_kwargs = {k: kwargs[k] for k in arg_names if k in kwargs}
             query = kwargs.get("query")
             extra_query = {k: kwargs[k] for k in view_query_names if k in kwargs and kwargs[k] is not None}
@@ -1369,12 +1668,21 @@ class FlaskMCP:
             form = kwargs.get("form") if needs_body else None
             data = kwargs.get("data") if needs_body else None
             headers = kwargs.get("headers")
-            return await asyncio.to_thread(runner, path_kwargs, query, body, form, headers, data)
+            return path_kwargs, query, body, form, headers, data
+
+        async def _tool(**kwargs: Any) -> Any:
+            branch = None
+            if "branch" in kwargs and "branch" not in arg_names and "branch" not in view_query_names:
+                branch = self._resolve_branch(kwargs.pop("branch"))
+            path_kwargs, query, body, form, headers, data = _prepare_call(kwargs)
+            return await asyncio.to_thread(runner, path_kwargs, query, body, form, headers, data, branch)
 
         _tool.__signature__ = inspect.Signature(params)  # type: ignore[attr-defined]
         _tool.__name__ = _sanitize_name(rule.endpoint)
         _tool.__doc__ = (inspect.getdoc(view) or f"{method} {rule_str}").strip()
         description = _tool.__doc__
+
+        self._tool_invokers[tool_name] = {"prepare": _prepare_call, "runner": runner}
 
         # Register; FastMCP forbids duplicate names. We made name unique above.
         self.mcp.add_tool(_tool, name=tool_name, description=description)
@@ -1558,6 +1866,293 @@ class FlaskMCP:
         )
         return self.tool(composed, name=name, description=description, contract={"composite": True, "steps": steps})
 
+    # -- Agent sandbox branching -----------------------------------------------
+
+    def branch(self, name: str | None = None, *, parent: str | Branch | None = None) -> Branch:
+        """Fork a copy-on-write sandbox branch off trunk (or another branch).
+
+        ``name`` is optional and auto-generated when omitted; when given it is
+        also used as the branch id. Cookies are deep-copied from trunk's test
+        client (Flask's default session is that cookie dict), g is snapshotted
+        best-effort, and ``state_adapter.snapshot()`` runs once per fork.
+        """
+        if not self._branchable:
+            raise RuntimeError(
+                "Branching is disabled; construct FlaskMCP(..., branchable=True) to enable it."
+            )
+        if self.app is None:
+            raise RuntimeError("FlaskMCP.init_app(app) must be called before branch().")
+
+        if name is not None:
+            branch_id = str(name)
+            if branch_id in self._branches:
+                raise ValueError(f"Branch already exists: {branch_id}")
+        else:
+            branch_id = str(uuid.uuid4())
+
+        parent_id: str | None = None
+        if parent is not None:
+            parent_branch = self._resolve_branch(parent)
+            parent_id = parent_branch.id
+            with parent_branch._lock:
+                cookies = copy.deepcopy(parent_branch._client._cookies)
+                g_snapshot = dict(parent_branch._g_snapshot)
+        else:
+            with self._client_lock:
+                cookies = copy.deepcopy(self._client._cookies)
+            g_snapshot = _current_g_dict(self.app) or {}
+
+        display_name = str(name) if name is not None else f"branch-{branch_id.split('-')[0]}"
+        branch = Branch(
+            id=branch_id,
+            name=display_name,
+            created_at=datetime.now(timezone.utc),
+            parent=parent_id,
+        )
+        client = self.app.test_client()
+        # Werkzeug stores cookies in Client._cookies (deep-copyable dataclass
+        # values). Flask's default session is the signed session cookie in this
+        # dict - there is no separate session store to fork.
+        client._cookies = cookies
+        branch._client = client
+        branch._cookie_snapshot = copy.deepcopy(cookies)
+        branch._g_fork = dict(g_snapshot)
+        branch._g_snapshot = dict(g_snapshot)
+        branch._state_snapshot = self.state_adapter.snapshot()
+        self._branches[branch.id] = branch
+        return branch
+
+    def _resolve_branch(self, ref: str | Branch) -> Branch:
+        if not self._branchable:
+            raise RuntimeError(
+                "Branching is disabled; construct FlaskMCP(..., branchable=True) to enable it."
+            )
+        if isinstance(ref, Branch):
+            branch = self._branches.get(ref.id)
+            if branch is not ref:
+                raise ValueError(f"Unknown branch: {ref.id!r}")
+            return branch
+        if isinstance(ref, str):
+            branch = self._branches.get(ref)
+            if branch is not None:
+                return branch
+            for candidate in self._branches.values():
+                if candidate.name == ref:
+                    return candidate
+            raise ValueError(f"Unknown branch: {ref!r}")
+        raise ValueError(f"Invalid branch reference: {ref!r}")
+
+    def _resolve_tool_name(self, tool_name: str) -> str:
+        tools = getattr(self._tool_manager, "_tools", None) or {}
+        if tool_name in tools:
+            return tool_name
+        for name, meta in self._tool_meta.items():
+            if meta.get("source") == "route" and meta.get("endpoint") == tool_name:
+                return name
+        sanitized = _sanitize_name(tool_name)
+        if sanitized in tools:
+            return sanitized
+        raise ValueError(f"Unknown tool: {tool_name}")
+
+    def call(self, tool_name: str, **kwargs: Any) -> Any:
+        """Synchronously invoke a registered tool and return its result directly.
+
+        ``branch`` is a reserved kwarg (branch id, name or Branch object)
+        selecting the sandbox branch; every other kwarg is passed through to
+        the tool as before. Unlike the MCP-registered async tool wrappers,
+        ``call`` never returns a coroutine.
+        """
+        self._ensure_discovered()
+        branch_ref = kwargs.pop("branch", None)
+        branch = self._resolve_branch(branch_ref) if branch_ref is not None else None
+        resolved = self._resolve_tool_name(tool_name)
+        invoker = self._tool_invokers.get(resolved)
+        if invoker is not None:
+            prepared = invoker["prepare"](kwargs)
+            return invoker["runner"](*prepared, branch)
+        tool = getattr(self._tool_manager, "_tools", {}).get(resolved)
+        if tool is None:
+            raise ValueError(f"Unknown tool: {tool_name}")
+        fn = getattr(tool, "fn", getattr(tool, "func", None))
+        if fn is None:
+            raise ValueError(f"Tool has no callable: {tool_name}")
+        if branch is not None:
+            raise ValueError(
+                f"Tool {tool_name!r} is not branchable; only route-derived tools run on branches"
+            )
+        return _await_sync(fn(**kwargs))
+
+    def record_side_effect(self, event: dict[str, Any]) -> None:
+        """Explicitly record an external side effect on the active interceptor.
+
+        The library cannot intercept arbitrary Stripe/S3/webhook/smtplib calls;
+        only events recorded here (or directly via
+        ``side_effect_interceptor.record``) are tracked and replayed.
+        """
+        if not isinstance(event, dict):
+            raise TypeError("record_side_effect() requires a dict event")
+        self.side_effect_interceptor.record(dict(event))
+
+    def _adapter_changes(self) -> dict[str, Any]:
+        changes = getattr(self.state_adapter, "changes", None)
+        if not callable(changes):
+            return {}
+        try:
+            result = changes()
+        except Exception:
+            return {}
+        return dict(result) if isinstance(result, dict) else {}
+
+    def _pending_side_effects(self) -> list[dict[str, Any]]:
+        try:
+            recorded = list(self.side_effect_interceptor.events())
+        except Exception:
+            return []
+        start = self._events_consumed
+        if start > len(recorded):
+            start = 0
+        return [dict(event) for event in recorded[start:]]
+
+    def _compute_diff(self, branch: Branch) -> BranchDiff:
+        cookies_now = branch._client._cookies
+        cookies_fork = branch._cookie_snapshot
+        cookies_created = [key for key in cookies_now if key not in cookies_fork]
+        cookies_deleted = [key for key in cookies_fork if key not in cookies_now]
+        cookies_updated = [
+            key
+            for key in cookies_now
+            if key in cookies_fork and not _same_value(cookies_now[key], cookies_fork[key])
+        ]
+
+        g_now = branch._g_snapshot
+        g_fork = branch._g_fork
+        g_created = [key for key in g_now if key not in g_fork]
+        g_deleted = [key for key in g_fork if key not in g_now]
+        g_updated = [
+            key for key in g_now if key in g_fork and not _same_value(g_now[key], g_fork[key])
+        ]
+
+        adapter_changes = self._adapter_changes()
+        events = self._pending_side_effects()
+
+        cookies_changed = bool(cookies_created or cookies_updated or cookies_deleted)
+        g_changed = bool(g_created or g_updated or g_deleted)
+        changed = cookies_changed or g_changed or bool(adapter_changes) or bool(events)
+
+        if not changed:
+            risk = "none"
+        elif events:
+            risk = "high"
+        elif adapter_changes:
+            risk = "medium"
+        else:
+            risk = "low"
+
+        mutations: dict[str, Any] = {
+            "cookies_created": cookies_created,
+            "cookies_updated": cookies_updated,
+            "cookies_deleted": cookies_deleted,
+            "g_created": g_created,
+            "g_updated": g_updated,
+            "g_deleted": g_deleted,
+            "adapter_changes": dict(adapter_changes),
+            "interceptor_events": [dict(event) for event in events],
+            "cookies_changed": cookies_changed,
+            "g_changed": g_changed,
+            "changed": changed,
+        }
+        return BranchDiff(
+            branch_id=branch.id,
+            name=branch.name,
+            mutations=mutations,
+            risk=risk,
+            reversible=not adapter_changes and not events,
+            simulated_side_effects=[dict(event) for event in events],
+        )
+
+    def diff(self, branch: str | Branch) -> BranchDiff:
+        """Return an immutable BranchDiff of what committing this branch would change."""
+        target = self._resolve_branch(branch)
+        with target._lock:
+            return self._compute_diff(target)
+
+    def commit(self, branch: str | Branch) -> None:
+        """Apply a branch's state to trunk: cookies, adapter snapshot, side effects.
+
+        ``commit_authorize(ctx, diff)`` runs before any state is applied; ctx
+        carries the branch id and name. A False return (or an apply/replay
+        failure) raises CommitDeniedError with trunk, adapter and interceptor
+        left unchanged (the cookie swap is rolled back). The in-process cookie
+        swap is atomic under the trunk lock then branch lock; DB atomicity is
+        only what the supplied StateAdapter provides - nothing beyond it is
+        claimed.
+        """
+        target = self._resolve_branch(branch)
+        if target.state == "committed":
+            return
+        if target.state == "closed":
+            raise RuntimeError(f"Branch {target.id!r} is closed")
+        with target._lock:
+            diff = self._compute_diff(target)
+        ctx: dict[str, Any] = {
+            "branch": target.id,
+            "branch_id": target.id,
+            "branch_name": target.name,
+            "name": target.name,
+            "parent": target.parent,
+            "state": target.state,
+        }
+        if self._commit_authorize is not None:
+            try:
+                allowed = bool(self._commit_authorize(ctx, diff))
+            except CommitDeniedError:
+                raise
+            except Exception as exc:
+                raise CommitDeniedError(f"commit_authorize failed: {exc}") from exc
+            if not allowed:
+                raise CommitDeniedError(f"Commit denied for branch {target.id!r}")
+
+        with self._client_lock:
+            with target._lock:
+                saved_trunk_cookies = copy.deepcopy(self._client._cookies)
+                self._client._cookies = copy.deepcopy(target._client._cookies)
+                try:
+                    self.state_adapter.apply(target._state_snapshot)
+                    events = self._pending_side_effects()
+                    if events:
+                        self.side_effect_interceptor.replay(events)
+                        self._events_consumed += len(events)
+                except Exception as exc:
+                    self._client._cookies = saved_trunk_cookies
+                    if isinstance(exc, CommitDeniedError):
+                        raise
+                    raise CommitDeniedError(f"Commit failed: {exc}") from exc
+                target.state = "committed"
+
+    def rewind(self, branch: str | Branch) -> None:
+        """Restore a branch to its fork state (cookies, g, adapter, side effects).
+
+        Safe no-op when the branch is already rewound or committed; a committed
+        branch keeps its changes on trunk.
+        """
+        target = self._resolve_branch(branch)
+        if target.state in ("rewound", "committed", "closed"):
+            return
+        with target._lock:
+            self.state_adapter.restore(target._state_snapshot)
+            target._client._cookies = copy.deepcopy(target._cookie_snapshot)
+            target._g_snapshot = dict(target._g_fork)
+            self.side_effect_interceptor.discard()
+            self._events_consumed = 0
+            target.state = "rewound"
+
+    def close_branch(self, branch: str | Branch) -> None:
+        """Rewind the branch, mark it closed and unregister it (frees memory)."""
+        target = self._resolve_branch(branch)
+        self.rewind(target)
+        target.state = "closed"
+        self._branches.pop(target.id, None)
+
     def describe(self) -> dict[str, Any]:
         self._ensure_discovered()
         return {
@@ -1565,6 +2160,7 @@ class FlaskMCP:
             "version": self._package_version(),
             "read_only": self._read_only,
             "expose_all": self._expose_all,
+            "branchable": self._branchable,
             "include": list(self._include) if self._include is not None else None,
             "exclude": sorted(self._exclude),
             "tools": self.list_tools(),

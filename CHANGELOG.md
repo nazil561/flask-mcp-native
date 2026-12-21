@@ -21,6 +21,25 @@ All notable changes to this project are documented in this file.
 ### Tests
 - 58 tests passing locally.
 
+## 0.2.5 - 2026-12-21
+
+### Added
+- Opt-in sandbox branching (`branchable=True`): `mcp.branch()` (optional auto-generated `name`; branch attributes `.id`, `.name`, `.created_at`, `.parent`), synchronous `mcp.call(..., branch=...)` where `branch` is a reserved kwarg accepting an id, name, or `Branch`, `mcp.diff()`, `mcp.commit()`, `mcp.rewind()` (safe no-op when already rewound or committed), and `mcp.close_branch()` (rewind plus free memory).
+- `BranchDiff` dataclass with `branch_id`, `name`, `mutations`, `risk`, `reversible`, `simulated_side_effects`, and `to_dict()`.
+- `StateAdapter` (`snapshot()`, `restore(snapshot)`, `apply(snapshot)`) and `SideEffectInterceptor` (`record(event)`, `events()`, `replay(events)`, `discard()`), both no-op by default.
+- `CommitDeniedError` when `commit_authorize` returns `False`.
+- Branch-local `flask.g` sync per branch call via a branch-local application context.
+
+### Changed
+- `__version__` 0.2.4 -> 0.2.5.
+
+### Limitations
+- Cannot roll back arbitrary external API calls without an interceptor.
+- Cannot roll back arbitrary module globals or background threads.
+- Cannot roll back file writes without a filesystem interceptor.
+- Cannot automatically roll back ORM writes without a configured `StateAdapter`.
+- The fork covers the Werkzeug test client cookie dict carrying Flask's default signed session cookie; there is no separate session store by default, and cookies and session are not two independent forked stores.
+
 ## 0.2.4 - 2026-12-14
 
 ### Fixed
