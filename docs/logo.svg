@@ -1,47 +1,110 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024" role="img" aria-label="flask-mcp-native logo">
-  <title>flask-mcp-native</title>
+<svg xmlns="http://w3.org" viewBox="0 0 1280 640" width="1280" height="640" fill="none">
   <defs>
-    <linearGradient id="navyGrad" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#111a29"/>
-      <stop offset="100%" stop-color="#0b111c"/>
+    <!-- Emerald-to-Cyan gradient for the MCP bridge bar -->
+    <linearGradient id="mcpBridgeGrad" x1="205" y1="320" x2="438" y2="320" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#10B981" />
+      <stop offset="100%" stop-color="#06B6D4" />
     </linearGradient>
-    <linearGradient id="tealGrad" x1="0%" y1="0%" x2="100%" y2="0%">
-      <stop offset="0%" stop-color="#0d9488"/>
-      <stop offset="55%" stop-color="#0e9688"/>
-      <stop offset="100%" stop-color="#14b8a6"/>
+
+    <!-- Matching gradient for the 'mcp' wordmark accent -->
+    <linearGradient id="mcpTextGrad" x1="650" y1="295" x2="825" y2="295" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#10B981" />
+      <stop offset="100%" stop-color="#06B6D4" />
     </linearGradient>
-    <mask id="ribbonKnockout">
-      <rect width="1024" height="1024" fill="#ffffff"/>
-      <polygon points="288,484 466,484 498,562 250,562" fill="#000000" stroke="#000000" stroke-width="24" stroke-linejoin="miter"/>
-      <polygon points="538,442 748,442 716,522 508,522" fill="#000000" stroke="#000000" stroke-width="24" stroke-linejoin="miter"/>
-      <polygon points="456,484 530,484 504,524 444,524" fill="#000000" stroke="#000000" stroke-width="20" stroke-linejoin="miter"/>
-    </mask>
+
+    <style>
+      .wordmark {
+        font-family: 'Space Grotesk', 'Geist', 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+        font-weight: 700;
+        font-size: 68px;
+        letter-spacing: -0.025em;
+      }
+      .subtitle {
+        font-family: 'JetBrains Mono', 'Geist Mono', 'Fira Code', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+        font-weight: 500;
+        font-size: 18px;
+        letter-spacing: 0.16em;
+      }
+    </style>
   </defs>
 
-  <!-- White background matching uploaded image -->
-  <rect width="1024" height="1024" fill="#ffffff"/>
+  <!-- GitHub Dark-Mode Background (#0D1117) with subtle rounded corners -->
+  <rect width="1280" height="640" rx="16" fill="#0D1117" />
 
-  <g mask="url(#ribbonKnockout)">
-    <!-- Tilted cylinder / flask neck (top-left) -->
-    <path d="M 318 328 L 442 356 C 432 392, 415 438, 402 474 L 298 462 C 304 420, 310 372, 318 328 Z"
-          fill="url(#navyGrad)"/>
-    <ellipse cx="380" cy="342" rx="68" ry="29" transform="rotate(14 380 342)" fill="url(#navyGrad)"/>
-    <ellipse cx="380" cy="342" rx="53" ry="19" transform="rotate(14 380 342)" fill="#ffffff"/>
+  <!-- ========================================================= -->
+  <!-- LEFT: 'f' + FLASK HORN EMBLEM                             -->
+  <!-- ========================================================= -->
+  <g transform="translate(88, 80) scale(0.48)">
+    <!-- 1. Sweeping 'f' Stem & Top Hook -->
+    <path
+      d="M 782 204
+         C 635 170, 505 245, 455 462
+         L 562 462
+         C 596 330, 668 286, 750 304
+         Z"
+      fill="#FFFFFF"
+    />
+    <path
+      d="M 488 522
+         C 455 622, 378 698, 250 704
+         L 218 800
+         C 402 820, 535 715, 594 522
+         Z"
+      fill="#FFFFFF"
+    />
 
-    <!-- Main sweeping upper arch -->
-    <path d="M 795 206 L 748 264 C 648 232, 552 322, 515 452 L 442 452 C 478 292, 608 172, 795 206 Z"
-          fill="url(#navyGrad)"/>
+    <!-- 2. Flask Powder Horn Rim & Upper Body -->
+    <path
+      fill-rule="evenodd"
+      clip-rule="evenodd"
+      d="M 308 326
+         C 314 294, 448 310, 444 356
+         C 442 375, 412 396, 396 460
+         L 295 460
+         C 305 390, 304 345, 308 326 Z
+         M 326 332
+         C 323 348, 422 365, 426 350
+         C 429 335, 329 316, 326 332 Z"
+      fill="#FFFFFF"
+    />
 
-    <!-- Inner middle hook branch -->
-    <path d="M 334 562 L 420 562 L 435 648 C 386 634, 352 604, 334 562 Z"
-          fill="url(#navyGrad)"/>
+    <!-- 3. Lower Horn Curve Joining the 'f' Stem -->
+    <path
+      d="M 304 540
+         C 324 606, 368 655, 426 680
+         L 458 616
+         C 424 598, 404 572, 395 540
+         Z"
+      fill="#FFFFFF"
+    />
 
-    <!-- Lower sweeping stem and descender tail -->
-    <path d="M 442 535 L 520 535 C 492 674, 386 782, 224 816 L 258 760 C 356 728, 416 654, 442 535 Z"
-          fill="url(#navyGrad)"/>
+    <!-- 4. Intersecting Stepped MCP Bridge & Security Gate -->
+    <path
+      d="M 278 476
+         L 455 476
+         L 455 496
+         L 512 496
+         L 524 446
+         L 728 446
+         L 692 522
+         L 495 522
+         L 484 552
+         L 246 552
+         Z"
+      fill="url(#mcpBridgeGrad)"
+    />
   </g>
 
-  <!-- Stepped emerald-teal ribbon -->
-  <polygon points="288,484 466,484 498,562 250,562" fill="url(#tealGrad)"/>
-  <polygon points="538,442 748,442 716,522 508,522" fill="url(#tealGrad)"/>
+  <!-- ========================================================= -->
+  <!-- RIGHT: WORDMARK & SUBTITLE                                -->
+  <!-- ========================================================= -->
+  <g transform="translate(500, 312)">
+    <text class="wordmark" x="0" y="0">
+      <tspan fill="#FFFFFF">flask</tspan><tspan fill="#484F58">-</tspan><tspan fill="url(#mcpTextGrad)">mcp</tspan><tspan fill="#484F58">-</tspan><tspan fill="#E6EDF3">native</tspan>
+    </text>
+
+    <text class="subtitle" x="3" y="46" fill="#8B949E">
+      ZERO-TRUST NATIVE MCP SERVER FOR FLASK
+    </text>
+  </g>
 </svg>
