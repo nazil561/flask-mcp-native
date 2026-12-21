@@ -1,0 +1,84 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 420" width="1280" height="420" role="img" aria-label="flask-mcp-native banner">
+  <title>flask-mcp-native</title>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#070b12"/>
+      <stop offset="50%" stop-color="#0d1524"/>
+      <stop offset="100%" stop-color="#0f2029"/>
+    </linearGradient>
+    <radialGradient id="glowTeal" cx="85%" cy="30%" r="55%">
+      <stop offset="0%" stop-color="#14b8a6" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#14b8a6" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glowBlue" cx="20%" cy="80%" r="50%">
+      <stop offset="0%" stop-color="#6366f1" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#6366f1" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="darkGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#111a29"/>
+      <stop offset="100%" stop-color="#0b111c"/>
+    </linearGradient>
+    <linearGradient id="tealGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#0d9488"/>
+      <stop offset="55%" stop-color="#0e9688"/>
+      <stop offset="100%" stop-color="#14b8a6"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="1280" height="420" fill="url(#bg)"/>
+  <rect width="1280" height="420" fill="url(#glowTeal)"/>
+  <rect width="1280" height="420" fill="url(#glowBlue)"/>
+
+  <!-- subtle grid -->
+  <g stroke="#ffffff" stroke-opacity="0.035" stroke-width="1">
+    <line x1="0" y1="105" x2="1280" y2="105"/>
+    <line x1="0" y1="210" x2="1280" y2="210"/>
+    <line x1="0" y1="315" x2="1280" y2="315"/>
+    <line x1="320" y1="0" x2="320" y2="420"/>
+    <line x1="640" y1="0" x2="640" y2="420"/>
+    <line x1="960" y1="0" x2="960" y2="420"/>
+  </g>
+
+  <!-- Logo card -->
+  <rect x="70" y="90" width="240" height="240" rx="36" fill="#ffffff" fill-opacity="0.96"/>
+  <g transform="translate(88, 108) scale(0.204)">
+    <path d="M 318 328 L 442 356 C 432 392, 415 438, 402 474 L 298 462 C 304 420, 310 372, 318 328 Z" fill="url(#darkGrad)"/>
+    <ellipse cx="380" cy="342" rx="68" ry="29" transform="rotate(14 380 342)" fill="url(#darkGrad)"/>
+    <ellipse cx="380" cy="342" rx="53" ry="19" transform="rotate(14 380 342)" fill="#ffffff"/>
+    <path d="M 795 206 L 748 264 C 648 232, 552 322, 515 452 L 442 452 C 478 292, 608 172, 795 206 Z" fill="url(#darkGrad)"/>
+    <path d="M 334 562 L 420 562 L 435 648 C 386 634, 352 604, 334 562 Z" fill="url(#darkGrad)"/>
+    <path d="M 442 535 L 520 535 C 492 674, 386 782, 224 816 L 258 760 C 356 728, 416 654, 442 535 Z" fill="url(#darkGrad)"/>
+    <g fill="#ffffff" stroke="#ffffff" stroke-width="28" stroke-linejoin="miter">
+      <polygon points="288,484 466,484 498,562 250,562"/>
+      <polygon points="538,442 748,442 716,522 508,522"/>
+      <polygon points="456,484 530,484 504,524 444,524"/>
+    </g>
+    <polygon points="288,484 466,484 498,562 250,562" fill="url(#tealGrad)"/>
+    <polygon points="538,442 748,442 716,522 508,522" fill="url(#tealGrad)"/>
+  </g>
+
+  <!-- Title -->
+  <text x="360" y="176" font-family="Inter, -apple-system, 'Segoe UI', sans-serif"
+        font-size="58" font-weight="800" fill="#f8fafc" letter-spacing="-1.5">flask-mcp-native</text>
+
+  <text x="360" y="226" font-family="Inter, -apple-system, 'Segoe UI', sans-serif"
+        font-size="24" font-weight="500" fill="#94a3b8">Expose any Flask application as a production-grade MCP server — in one line.</text>
+
+  <!-- Feature pills -->
+  <g transform="translate(360, 270)" font-family="Inter, -apple-system, 'Segoe UI', sans-serif" font-size="15" font-weight="600">
+    <rect x="0" y="0" width="178" height="38" rx="19" fill="#14b8a6" fill-opacity="0.15" stroke="#14b8a6" stroke-opacity="0.5"/>
+    <text x="89" y="24" text-anchor="middle" fill="#5eead4">Flask-Native MCP</text>
+
+    <rect x="192" y="0" width="168" height="38" rx="19" fill="#6366f1" fill-opacity="0.15" stroke="#818cf8" stroke-opacity="0.5"/>
+    <text x="276" y="24" text-anchor="middle" fill="#c7d2fe">Deny-by-Default</text>
+
+    <rect x="374" y="0" width="186" height="38" rx="19" fill="#6366f1" fill-opacity="0.15" stroke="#818cf8" stroke-opacity="0.5"/>
+    <text x="467" y="24" text-anchor="middle" fill="#c7d2fe">Multi-Schema Bridge</text>
+
+    <rect x="574" y="0" width="150" height="38" rx="19" fill="#6366f1" fill-opacity="0.15" stroke="#818cf8" stroke-opacity="0.5"/>
+    <text x="649" y="24" text-anchor="middle" fill="#c7d2fe">Composite Tools</text>
+  </g>
+
+  <text x="360" y="356" font-family="JetBrains Mono, ui-monospace, monospace"
+        font-size="16" fill="#64748b">github.com/nazil561/flask-mcp-native</text>
+</svg>
