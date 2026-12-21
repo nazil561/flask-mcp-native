@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="./logo.svg" alt="flask-mcp-native logo" width="130" height="130" />
+<img src=".docs/logo.svg" alt="flask-mcp-native logo" width="130" height="130" />
 
 # flask-mcp-native
 
