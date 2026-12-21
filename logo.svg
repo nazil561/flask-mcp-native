@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 1000" width="1000" height="1000" role="img" aria-label="flask-mcp-native logo">
+  <title>flask-mcp-native</title>
+  <defs>
+    <linearGradient id="ribbonGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#10b981"/>
+      <stop offset="52%" stop-color="#0ec99b"/>
+      <stop offset="100%" stop-color="#06b6d4"/>
+    </linearGradient>
+    <linearGradient id="whiteGrad" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="100%" stop-color="#f1f5f9"/>
+    </linearGradient>
+  </defs>
+  <rect width="1000" height="1000" fill="#0b0f17"/>
+  <g fill="url(#whiteGrad)">
+    <path d="M 312 340 L 438 368 C 428 402, 414 438, 402 474 L 298 466 C 303 422, 307 380, 312 340 Z"/>
+    <ellipse cx="375" cy="343" rx="67" ry="28" transform="rotate(14 375 343)"/>
+    <ellipse cx="375" cy="343" rx="48" ry="16" transform="rotate(14 375 343)" fill="#0b0f17"/>
+    <path d="M 784 212 L 748 266 C 648 238, 558 318, 514 444 L 464 446 C 498 288, 608 174, 784 212 Z"/>
+    <path d="M 462 518 L 552 512 C 530 642, 474 736, 384 786 C 334 814, 276 824, 220 816 L 252 758 C 304 762, 348 744, 382 708 C 412 676, 440 614, 462 518 Z"/>
+    <path d="M 334 552 L 424 550 L 434 632 C 390 618, 356 590, 334 552 Z"/>
+  </g>
+  <g fill="none" stroke="#0b0f17" stroke-width="22" stroke-linejoin="miter">
+    <polygon points="282,480 464,474 488,550 250,556"/>
+    <polygon points="526,440 730,434 696,512 498,518"/>
+  </g>
+  <polygon points="282,480 464,474 488,550 250,556" fill="url(#ribbonGrad)"/>
+  <polygon points="526,440 730,434 696,512 498,518" fill="url(#ribbonGrad)"/>
+  <polygon points="458,480 526,474 502,516 446,520" fill="url(#ribbonGrad)"/>
+</svg>
