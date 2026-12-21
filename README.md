@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="./docs/banner.svg" alt="flask-mcp-native — Zero-Trust Native MCP Server for Flask" width="100%" />
+<img src="./docs/logo.svg" alt="flask-mcp-native — Zero-Trust Native MCP Server for Flask" width="100%" />
 
 <br/>
 
