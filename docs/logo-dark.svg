@@ -1,88 +1,56 @@
-<?xml version="1.0" encoding="UTF-8" standalone="no"?>
-<!--
-  flask-mcp-native — Dark Mode Wordmark
-  Light-on-dark version for documentation backgrounds.
-  Flask indigo gradient → MCP purple gradient, subtle glow.
--->
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 420 128" width="420" height="128" role="img" aria-label="flask-mcp-native dark wordmark">
-  <title>flask-mcp-native</title>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1336 751" width="1336" height="751" role="img" aria-label="flask-mcp-native — Zero-Trust Native MCP Server for Flask">
+  <title>flask-mcp-native — Zero-Trust Native MCP Server for Flask</title>
   <defs>
-    <!-- Dark-mode flask body gradient -->
-    <linearGradient id="fmnBodyD" x1="0%" y1="0%" x2="0%" y2="100%">
-      <stop offset="0%" stop-color="#38bdf8"/>
-      <stop offset="50%" stop-color="#6366f1"/>
-      <stop offset="100%" stop-color="#a855f7"/>
-    </linearGradient>
-
-    <!-- Dark-mode liquid gradient -->
-    <linearGradient id="fmnLiquidD" x1="0%" y1="0%" x2="0%" y2="100%">
-      <stop offset="0%" stop-color="#a78bfa"/>
-      <stop offset="100%" stop-color="#f472b6"/>
-    </linearGradient>
-
-    <!-- Subtle gloss for dark mode -->
-    <linearGradient id="fmnGlossD" x1="0%" y1="0%" x2="0%" y2="100%">
-      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.3"/>
-      <stop offset="100%" stop-color="#ffffff" stop-opacity="0"/>
-    </linearGradient>
-
-    <!-- Dark hub glow -->
-    <radialGradient id="fmnHubGlowD" cx="50%" cy="50%" r="50%">
-      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.8"/>
-      <stop offset="50%" stop-color="#c4b5fd" stop-opacity="0.4"/>
-      <stop offset="100%" stop-color="#c4b5fd" stop-opacity="0"/>
+    <radialGradient id="bgGlow" cx="32%" cy="48%" r="65%">
+      <stop offset="0%" stop-color="#101827"/>
+      <stop offset="45%" stop-color="#0a0f18"/>
+      <stop offset="100%" stop-color="#06090f"/>
     </radialGradient>
+    <linearGradient id="bgVert" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#05080d"/>
+      <stop offset="50%" stop-color="#0b111c"/>
+      <stop offset="100%" stop-color="#05080e"/>
+    </linearGradient>
+    <linearGradient id="ribbonGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#12b886"/>
+      <stop offset="52%" stop-color="#0cb89a"/>
+      <stop offset="100%" stop-color="#06b6d4"/>
+    </linearGradient>
+    <linearGradient id="mcpTextGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#12b886"/>
+      <stop offset="50%" stop-color="#0cb89a"/>
+      <stop offset="100%" stop-color="#06b6d4"/>
+    </linearGradient>
+    <mask id="knockoutBanner">
+      <rect width="1336" height="751" fill="#ffffff"/>
+      <ellipse cx="377" cy="343" rx="49" ry="16" transform="rotate(14 377 343)" fill="#000000"/>
+      <polygon points="278,478 462,474 486,550 246,554" fill="#000000" stroke="#000000" stroke-width="22" stroke-linejoin="miter"/>
+      <polygon points="522,442 728,436 694,512 496,516" fill="#000000" stroke="#000000" stroke-width="22" stroke-linejoin="miter"/>
+      <polygon points="455,476 528,472 502,516 442,520" fill="#000000" stroke="#000000" stroke-width="16" stroke-linejoin="miter"/>
+    </mask>
   </defs>
 
-  <!-- Outer subtle glow -->
-  <circle cx="70" cy="74" r="56" fill="#6366f1" opacity="0.05"/>
+  <rect width="1336" height="751" fill="url(#bgVert)"/>
+  <rect width="1336" height="751" fill="url(#bgGlow)"/>
 
-  <!-- Flask neck rim (dark mode) -->
-  <rect x="58" y="8" width="26" height="9" rx="3" fill="url(#fmnBodyD)"/>
-  <rect x="58" y="8" width="26" height="3" rx="1.5" fill="url(#fmnGlossD)"/>
+  <!-- Logo Mark Scaled & Positioned Left -->
+  <g transform="translate(45, 75) scale(0.56)">
+    <g mask="url(#knockoutBanner)" fill="#ffffff">
+      <path d="M 314 340 L 438 368 C 428 404, 413 438, 400 476 L 298 468 C 304 424, 308 380, 314 340 Z"/>
+      <ellipse cx="376" cy="343" rx="67" ry="27" transform="rotate(14 376 343)"/>
+      <path d="M 785 212 L 751 264 C 648 236, 558 316, 512 444 L 464 444 C 498 288, 610 174, 785 212 Z"/>
+      <path d="M 312 552 L 415 552 L 424 594 C 442 576, 448 552, 448 552 L 556 516 C 542 628, 496 722, 404 774 C 350 804, 288 820, 220 816 L 252 756 C 304 758, 346 738, 378 702 C 392 686, 402 674, 408 662 C 368 636, 334 598, 312 552 Z"/>
+    </g>
+    <polygon points="278,478 462,474 486,550 246,554" fill="url(#ribbonGrad)"/>
+    <polygon points="522,442 728,436 694,512 496,516" fill="url(#ribbonGrad)"/>
+    <polygon points="456,478 522,474 500,512 446,516" fill="url(#ribbonGrad)"/>
+  </g>
 
-  <!-- Flask body -->
-  <path d="M64 15 L82 15 L82 42 L114 106 Q122 120 106 120 L34 120 Q18 120 26 106 L64 42 Z"
-        fill="url(#fmnBodyD)"/>
-
-  <!-- Glass highlight -->
-  <path d="M68 44 L54 100 Q53 104 55 106 L57 106 Q54 104 55 100 L70 46 Z"
-        fill="#ffffff" opacity="0.18"/>
-
-  <!-- Liquid -->
-  <path d="M35 92 L101 92 L106 106 Q114 118 100 118 L38 118 Q12 118 28 106 Z"
-        fill="url(#fmnLiquidD)"/>
-
-  <!-- Liquid highlight -->
-  <ellipse cx="68" cy="92" rx="40" ry="3" fill="#e9d5ff" opacity="0.6"/>
-
-  <!-- MCP hub inside liquid -->
-  <line x1="52" y1="112" x2="68" y2="92"
-        stroke="#ffffff" stroke-width="2.5" stroke-linecap="round"/>
-  <line x1="84" y1="112" x2="68" y2="92"
-        stroke="#ffffff" stroke-width="2.5" stroke-linecap="round"/>
-  <line x1="52" y1="112" x2="84" y2="112"
-        stroke="#ffffff" stroke-width="2.5" stroke-linecap="round"/>
-
-  <!-- Hub glow -->
-  <circle cx="68" cy="92" r="13" fill="url(#fmnHubGlowD)"/>
-
-  <!-- Node dots -->
-  <circle cx="68" cy="92" r="5" fill="#ffffff"/>
-  <circle cx="52" cy="112" r="4" fill="#ffffff"/>
-  <circle cx="84" cy="112" r="4" fill="#ffffff"/>
-  <circle cx="68" cy="92" r="2" fill="#c084fc"/>
-
-  <!-- Center accent -->
-  <circle cx="68" cy="92" r="3" fill="#a855f7"/>
-
-  <!-- Dark wordmark text -->
-  <text x="170" y="68" font-family="Inter, -apple-system, 'Segoe UI', system-ui, sans-serif"
-        font-size="38" font-weight="900" fill="#f8fafc" letter-spacing="-0.5">
-    flask-mcp-native
+  <!-- Title -->
+  <text x="520" y="387" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="82" font-weight="700" letter-spacing="-1.5">
+    <tspan fill="#f4f7fb">flask-</tspan><tspan fill="url(#mcpTextGrad)">mcp</tspan><tspan fill="#f4f7fb">-native</tspan>
   </text>
-  <text x="170" y="96" font-family="Inter, -apple-system, 'Segoe UI', system-ui, sans-serif"
-        font-size="13" font-weight="500" fill="#94a3b8" letter-spacing="0.1">
-    Flask to MCP in one line
+  <text x="525" y="438" font-family="JetBrains Mono, 'SF Mono', 'Fira Code', ui-monospace, Menlo, Consolas, monospace" font-size="22.5" font-weight="500" letter-spacing="2.4" fill="#8b949e">
+    ZERO-TRUST NATIVE MCP SERVER FOR FLASK
   </text>
 </svg>
