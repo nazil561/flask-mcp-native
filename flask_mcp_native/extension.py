@@ -12,7 +12,7 @@ import threading
 import time
 import uuid
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Protocol, Type, runtime_checkable
 from urllib.parse import quote
 
@@ -802,7 +802,55 @@ def _await_sync(awaitable: Any) -> Any:
         raise box["error"]
     return box["result"]
 
+class CommitExpiredError(RuntimeError):
+    """Raised when a commit is too old to undo or revert."""
 
+
+@dataclass(frozen=True)
+class CommitRecord:
+    """Immutable metadata for a successful branch commit or revert."""
+
+    commit_id: str
+    branch_id: str
+    branch_name: str
+    committed_at: datetime
+    expires_at: datetime
+    reversible: bool
+    diff: dict[str, Any]
+    reverts: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "commit_id": self.commit_id,
+            "branch_id": self.branch_id,
+            "branch_name": self.branch_name,
+            "committed_at": self.committed_at.isoformat(),
+            "expires_at": self.expires_at.isoformat(),
+            "reversible": self.reversible,
+            "diff": _json_safe(self.diff),
+            "reverts": self.reverts,
+        }
+        return {
+            "commit_id": self.commit_id,
+            "branch_id": self.branch_id,
+            "branch_name": self.branch_name,
+            "committed_at": self.committed_at.isoformat(),
+            "expires_at": self.expires_at.isoformat(),
+            "reversible": self.reversible,
+            "diff": _json_safe(self.diff),
+        }
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "commit_id": self.commit_id,
+            "branch_id": self.branch_id,
+            "branch_name": self.branch_name,
+            "committed_at": self.committed_at.isoformat(),
+            "expires_at": self.expires_at.isoformat(),
+            "reversible": self.reversible,
+            "diff": _json_safe(self.diff),
+            "reverts": self.reverts,
+        }
 class FlaskMCP:
     def __init__(
         self,
@@ -838,7 +886,8 @@ class FlaskMCP:
         state_adapter: Any | None = None,
         side_effect_interceptor: Any | None = None,
         commit_authorize: Callable[[dict[str, Any], BranchDiff], bool] | None = None,
-    ):
+        commit_retention_days: int = 30,
+        ):
         """Expose Flask routes as MCP tools.
 
         Security defaults: read_only=True (GET only). For real agent-facing use,
@@ -914,10 +963,24 @@ class FlaskMCP:
         self._branchable = bool(branchable)
         self.state_adapter = _coerce_hook(state_adapter, NullStateAdapter)
         self.side_effect_interceptor = _coerce_hook(side_effect_interceptor, NullSideEffectInterceptor)
+        if (
+            isinstance(commit_retention_days, bool)
+            or not isinstance(commit_retention_days, int)
+            or commit_retention_days <= 0
+        ):
+            raise ValueError("commit_retention_days must be a positive integer")
         self._commit_authorize = commit_authorize
+        self._commit_retention_days = commit_retention_days
+        self._commit_history: list[CommitRecord] = []
+        self._commit_snapshots: dict[str, Any] = {}
+        self._undone_commits: set[str] = set()
+        self._reverted_commits: set[str] = set()
+        self._commit_lock = threading.RLock()
         self._branches: dict[str, Branch] = {}
         self._tool_invokers: dict[str, dict[str, Any]] = {}
         self._events_consumed = 0
+        # Persistent Flask g state for trunk requests.
+        self._trunk_g_snapshot: dict[str, Any] = {}
         if app is not None:
             self.init_app(app, auto_discover=auto_discover)
 
@@ -936,6 +999,7 @@ class FlaskMCP:
         self._clear_route_tools()
         self._branches.clear()
         self._events_consumed = 0
+        self._trunk_g_snapshot = {}
         self._discovered = False
         # persistent test client preserves cookies/session across tool calls
         self._client = app.test_client()
@@ -1564,47 +1628,87 @@ class FlaskMCP:
                     req_kwargs["data"] = data
                 if headers is not None:
                     req_kwargs["headers"] = headers
-                lock = branch._lock if branch is not None else self._client_lock
-                client = branch._client if branch is not None else (self._client or app.test_client())
-                branch_ctx = None
+                lock = (
+                    branch._lock
+                    if branch is not None
+                    else self._client_lock
+                )
+                client = (
+                    branch._client
+                    if branch is not None
+                    else (self._client or app.test_client())
+                )
+                managed_ctx = app.app_context()
+                context_pushed = False
                 try:
                     with lock:
-                        if branch is not None:
-                            # Branch-local flask.g (best-effort): push our own app
-                            # context so the request reuses it and view writes land
-                            # in the branch snapshot, never in a long-lived outer
-                            # trunk context. Captured back into the branch below.
-                            branch_ctx = app.app_context()
-                            branch_ctx.push()
-                            _restore_branch_g(branch._g_snapshot)
+                        managed_ctx.push()
+                        context_pushed = True
                         try:
+                            # Restore persistent Flask g state.
+                            if branch is not None:
+                                _restore_branch_g(branch._g_snapshot)
+                            else:
+                                _restore_branch_g(self._trunk_g_snapshot)
+
                             resp = client.open(path, **req_kwargs)
+
                             raw = resp.get_data()
                             status_code = resp.status_code
                             mimetype = resp.mimetype
                             content_type = resp.content_type or ""
+
                         finally:
-                            if branch_ctx is not None:
-                                try:
-                                    captured = _current_g_dict(app)
-                                    if captured is not None:
+                            try:
+                                # Save Flask g state after request.
+                                captured = _current_g_dict(app)
+
+                                if captured is not None:
+                                    if branch is not None:
                                         branch._g_snapshot = captured
-                                finally:
-                                    branch_ctx.pop()
-                                    branch_ctx = None
+                                    else:
+                                        self._trunk_g_snapshot = captured
+
+                            finally:
+                                if context_pushed:
+                                    managed_ctx.pop()
+                                    context_pushed = False
+
                 except RuntimeError as e:
                     msg = str(e)
+
                     if "async" in msg.lower():
-                        otel_span.set_attribute("flask-mcp.async.error", msg)
+                        otel_span.set_attribute(
+                            "flask-mcp.async.error", msg
+                        )
+
                         return finish({
                             "error": True,
                             "status_code": 500,
-                            "body": "Async Flask view requires Flask async support. Install with: pip install flask[async] (provides asgiref). Original: " + msg,
+                            "body": (
+                                "Async Flask view requires Flask async support. "
+                                "Install with: pip install flask[async] "
+                                "(provides asgiref). Original: " + msg
+                            ),
                         }, status_code=500, error=True)
-                    return finish({"error": True, "status_code": 500, "body": msg}, status_code=500, error=True)
+
+                    return finish({
+                        "error": True,
+                        "status_code": 500,
+                        "body": msg,
+                    }, status_code=500, error=True)
+
                 except Exception as e:
-                    otel_span.set_attribute("flask-mcp.execution.error", str(e))
-                    return finish({"error": True, "status_code": 500, "body": f"Tool execution error: {e}"}, status_code=500, error=True)
+                    otel_span.set_attribute(
+                        "flask-mcp.execution.error", str(e)
+                    )
+
+                    return finish({
+                        "error": True,
+                        "status_code": 500,
+                        "body": f"Tool execution error: {e}",
+                    }, status_code=500, error=True)
+
 
                 # Record response status on span
                 otel_span.set_attribute("flask-mcp.status_code", status_code)
@@ -1900,7 +2004,7 @@ class FlaskMCP:
         else:
             with self._client_lock:
                 cookies = copy.deepcopy(self._client._cookies)
-            g_snapshot = _current_g_dict(self.app) or {}
+                g_snapshot = dict(self._trunk_g_snapshot)
 
         display_name = str(name) if name is not None else f"branch-{branch_id.split('-')[0]}"
         branch = Branch(
@@ -2066,27 +2170,20 @@ class FlaskMCP:
             name=branch.name,
             mutations=mutations,
             risk=risk,
-            reversible=not adapter_changes and not events,
+            reversible=not events,
             simulated_side_effects=[dict(event) for event in events],
         )
-
     def diff(self, branch: str | Branch) -> BranchDiff:
         """Return an immutable BranchDiff of what committing this branch would change."""
         target = self._resolve_branch(branch)
         with target._lock:
             return self._compute_diff(target)
 
-    def commit(self, branch: str | Branch) -> None:
-        """Apply a branch's state to trunk: cookies, adapter snapshot, side effects.
 
-        ``commit_authorize(ctx, diff)`` runs before any state is applied; ctx
-        carries the branch id and name. A False return (or an apply/replay
-        failure) raises CommitDeniedError with trunk, adapter and interceptor
-        left unchanged (the cookie swap is rolled back). The in-process cookie
-        swap is atomic under the trunk lock then branch lock; DB atomicity is
-        only what the supplied StateAdapter provides - nothing beyond it is
-        claimed.
-        """
+
+
+    def commit(self, branch: str | Branch) -> None:
+        """Apply a branch to trunk and record the successful commit."""
         target = self._resolve_branch(branch)
         if target.state == "committed":
             return
@@ -2102,32 +2199,472 @@ class FlaskMCP:
             "parent": target.parent,
             "state": target.state,
         }
+
         if self._commit_authorize is not None:
             try:
                 allowed = bool(self._commit_authorize(ctx, diff))
             except CommitDeniedError:
                 raise
             except Exception as exc:
-                raise CommitDeniedError(f"commit_authorize failed: {exc}") from exc
+                raise CommitDeniedError(
+                    f"commit_authorize failed: {exc}"
+                ) from exc
+
             if not allowed:
-                raise CommitDeniedError(f"Commit denied for branch {target.id!r}")
+                raise CommitDeniedError(
+                    f"Commit denied for branch {target.id!r}"
+                )
 
         with self._client_lock:
             with target._lock:
-                saved_trunk_cookies = copy.deepcopy(self._client._cookies)
-                self._client._cookies = copy.deepcopy(target._client._cookies)
+                saved_trunk_cookies = copy.deepcopy(
+                    self._client._cookies
+                )
+                saved_adapter_state = copy.deepcopy(
+                    self.state_adapter.snapshot()
+                )
+                saved_trunk_g = copy.deepcopy(
+                    self._trunk_g_snapshot
+                )
+
                 try:
+                    self._client._cookies = copy.deepcopy(
+                        target._client._cookies
+                    )
+
+                    self._trunk_g_snapshot = copy.deepcopy(
+                        target._g_snapshot
+                    )
+
                     self.state_adapter.apply(target._state_snapshot)
+
                     events = self._pending_side_effects()
                     if events:
                         self.side_effect_interceptor.replay(events)
                         self._events_consumed += len(events)
+
                 except Exception as exc:
                     self._client._cookies = saved_trunk_cookies
+                    self._trunk_g_snapshot = saved_trunk_g
+
+                    try:
+                        self.state_adapter.restore(saved_adapter_state)
+                    except Exception as rollback_exc:
+                        raise CommitDeniedError(
+                            f"Commit failed: {exc}; adapter rollback failed: "
+                            f"{rollback_exc}"
+                        ) from exc
+
                     if isinstance(exc, CommitDeniedError):
                         raise
-                    raise CommitDeniedError(f"Commit failed: {exc}") from exc
+
+                    raise CommitDeniedError(
+                        f"Commit failed: {exc}"
+                    ) from exc
+
+                committed_at = datetime.now(timezone.utc)
+                commit_id = str(uuid.uuid4())
+
+                record = CommitRecord(
+                    commit_id=commit_id,
+                    branch_id=target.id,
+                    branch_name=target.name,
+                    committed_at=committed_at,
+                    expires_at=committed_at + timedelta(
+                        days=self._commit_retention_days
+                    ),
+                    reversible=diff.reversible,
+                    diff=diff.to_dict(),
+                )
+
+                with self._commit_lock:
+                    self._commit_history.append(record)
+
+                    self._commit_snapshots[commit_id] = {
+                        # State before commit
+                        "before_cookies": saved_trunk_cookies,
+                        "before_g": saved_trunk_g,
+                        "before_adapter": saved_adapter_state,
+
+                        # State after commit
+                        "after_cookies": copy.deepcopy(
+                            self._client._cookies
+                        ),
+                        "after_g": copy.deepcopy(
+                            self._trunk_g_snapshot
+                        ),
+                        "after_adapter": copy.deepcopy(
+                            target._state_snapshot
+                        ),
+                    }
+
                 target.state = "committed"
+
+
+    def undo_commit(self, commit_id: str | None = None) -> dict[str, Any]:
+        """Undo the latest reversible commit if trunk state is unchanged."""
+        with self._client_lock:
+            with self._commit_lock:
+                if not self._commit_history:
+                    raise ValueError("No commits available to undo")
+
+                record = self._commit_history[-1]
+
+                if commit_id is not None and commit_id != record.commit_id:
+                    raise ValueError(
+                        "Only the latest commit can be undone"
+                    )
+
+                if record.commit_id in self._undone_commits:
+                    raise ValueError(
+                        f"Commit {record.commit_id!r} has already been undone"
+                    )
+
+                if record.expires_at <= datetime.now(timezone.utc):
+                    raise CommitExpiredError(
+                        f"Commit {record.commit_id!r} has expired"
+                    )
+
+                if not record.reversible:
+                    raise CommitDeniedError(
+                        "This commit cannot be undone because it contains "
+                        "non-reversible changes"
+                    )
+
+                snapshot = self._commit_snapshots.get(record.commit_id)
+
+                if snapshot is None:
+                    raise CommitExpiredError(
+                        f"Snapshot for commit {record.commit_id!r} is unavailable"
+                    )
+
+                # Verify trunk still matches the state produced by this commit.
+                current_cookies = copy.deepcopy(
+                    self._client._cookies
+                )
+                current_g = copy.deepcopy(
+                    self._trunk_g_snapshot
+                )
+                current_adapter = copy.deepcopy(
+                    self.state_adapter.snapshot()
+                )
+
+                if current_cookies != snapshot["after_cookies"]:
+                    raise CommitDeniedError(
+                        "Cannot undo: trunk cookies changed after commit"
+                    )
+
+                if current_g != snapshot["after_g"]:
+                    raise CommitDeniedError(
+                        "Cannot undo: trunk Flask g state changed after commit"
+                    )
+
+                if current_adapter != snapshot["after_adapter"]:
+                    raise CommitDeniedError(
+                        "Cannot undo: adapter state changed after commit"
+                    )
+
+                try:
+                    self._client._cookies = copy.deepcopy(
+                        snapshot["before_cookies"]
+                    )
+
+                    self._trunk_g_snapshot = copy.deepcopy(
+                        snapshot["before_g"]
+                    )
+
+                    self.state_adapter.restore(
+                        copy.deepcopy(snapshot["before_adapter"])
+                    )
+
+                except Exception as exc:
+                    # Attempt to restore the state that existed before undo.
+                    self._client._cookies = current_cookies
+                    self._trunk_g_snapshot = current_g
+
+                    try:
+                        self.state_adapter.restore(current_adapter)
+                    except Exception as rollback_exc:
+                        raise CommitDeniedError(
+                            f"Undo failed: {exc}; rollback also failed: "
+                            f"{rollback_exc}"
+                        ) from exc
+
+                    raise CommitDeniedError(
+                        f"Undo failed: {exc}"
+                    ) from exc
+
+                self._undone_commits.add(record.commit_id)
+                # If this was a compensating revert commit, allow the original
+                # commit to be reverted again after its revert has been undone.
+                if record.reverts is not None:
+                    self._reverted_commits.discard(record.reverts)
+
+                return {
+                    "success": True,
+                    "action": "undo",
+                    "commit_id": record.commit_id,
+                    "branch_id": record.branch_id,
+                    "branch_name": record.branch_name,
+                    "message": "Commit successfully undone",
+                }
+
+    def revert_commit(self, commit_id: str) -> dict[str, Any]:
+        """
+        Revert a commit by creating a new compensating commit.
+
+        The target commit can only be reverted when trunk still matches
+        the exact state produced by that commit. This prevents overwriting
+        unrelated changes.
+        """
+        if not isinstance(commit_id, str) or not commit_id.strip():
+            raise ValueError("commit_id must be a non-empty string")
+
+        with self._client_lock:
+            with self._commit_lock:
+
+                # 1. Find the original commit.
+                record = next(
+                    (
+                        item for item in self._commit_history
+                        if item.commit_id == commit_id
+                    ),
+                    None,
+                )
+
+                if record is None:
+                    raise ValueError(
+                        f"Commit not found: {commit_id!r}"
+                    )
+
+                # 2. Validate commit status.
+                if record.expires_at <= datetime.now(timezone.utc):
+                    raise CommitExpiredError(
+                        f"Commit {commit_id!r} has expired"
+                    )
+
+                if commit_id in self._undone_commits:
+                    raise ValueError(
+                        f"Commit {commit_id!r} has already been undone"
+                    )
+
+                if commit_id in self._reverted_commits:
+                    raise ValueError(
+                        f"Commit {commit_id!r} has already been reverted"
+                    )
+
+                if not record.reversible:
+                    raise CommitDeniedError(
+                        "This commit cannot be reverted because it contains "
+                        "non-reversible changes"
+                    )
+
+                snapshot = self._commit_snapshots.get(commit_id)
+
+                if snapshot is None:
+                    raise CommitExpiredError(
+                        f"Snapshot for commit {commit_id!r} is unavailable"
+                    )
+
+                # 3. Capture current trunk state.
+                current_cookies = copy.deepcopy(
+                    self._client._cookies
+                )
+                current_g = copy.deepcopy(
+                    self._trunk_g_snapshot
+                )
+                current_adapter = copy.deepcopy(
+                    self.state_adapter.snapshot()
+                )
+
+                # 4. Strict safety check:
+                # Revert only if trunk still matches the target commit's
+                # exact post-commit state.
+                if current_cookies != snapshot["after_cookies"]:
+                    raise CommitDeniedError(
+                        "Cannot revert: trunk cookies changed after commit"
+                    )
+
+                if current_g != snapshot["after_g"]:
+                    raise CommitDeniedError(
+                        "Cannot revert: trunk Flask g state changed after commit"
+                    )
+
+                if current_adapter != snapshot["after_adapter"]:
+                    raise CommitDeniedError(
+                        "Cannot revert: adapter state changed after commit"
+                    )
+
+                # 5. Run the existing authorization hook.
+                if self._commit_authorize is not None:
+                    try:
+                        original_diff = record.diff
+
+                        authorization_diff = BranchDiff(
+                            branch_id=record.branch_id,
+                            name=record.branch_name,
+                            mutations=original_diff.get("mutations", {}),
+                            risk=original_diff.get("risk", "medium"),
+                            reversible=record.reversible,
+                            simulated_side_effects=original_diff.get(
+                                "simulated_side_effects", []
+                            ),
+                        )
+
+                        ctx = {
+                            "action": "revert",
+                            "commit_id": commit_id,
+                            "branch": record.branch_id,
+                            "branch_id": record.branch_id,
+                            "branch_name": record.branch_name,
+                            "name": record.branch_name,
+                            "state": "revert",
+                        }
+
+                        allowed = bool(
+                            self._commit_authorize(
+                                ctx,
+                                authorization_diff,
+                            )
+                        )
+
+                    except CommitDeniedError:
+                        raise
+
+                    except Exception as exc:
+                        raise CommitDeniedError(
+                            f"Revert authorization failed: {exc}"
+                        ) from exc
+
+                    if not allowed:
+                        raise CommitDeniedError(
+                            f"Revert denied for commit {commit_id!r}"
+                        )
+
+                # 6. Restore the state from before the original commit.
+                try:
+                    self._client._cookies = copy.deepcopy(
+                        snapshot["before_cookies"]
+                    )
+
+                    self._trunk_g_snapshot = copy.deepcopy(
+                        snapshot["before_g"]
+                    )
+
+                    self.state_adapter.restore(
+                        copy.deepcopy(snapshot["before_adapter"])
+                    )
+
+                except Exception as exc:
+                    # Roll back to the state that existed before revert.
+                    self._client._cookies = current_cookies
+                    self._trunk_g_snapshot = current_g
+
+                    try:
+                        self.state_adapter.restore(current_adapter)
+                    except Exception as rollback_exc:
+                        raise CommitDeniedError(
+                            f"Revert failed: {exc}; rollback also failed: "
+                            f"{rollback_exc}"
+                        ) from exc
+
+                    raise CommitDeniedError(
+                        f"Revert failed: {exc}"
+                    ) from exc
+
+                # 7. Create a new compensating commit.
+                reverted_at = datetime.now(timezone.utc)
+                reverted_id = str(uuid.uuid4())
+
+                revert_record = CommitRecord(
+                    commit_id=reverted_id,
+                    branch_id=record.branch_id,
+                    branch_name=f"revert:{record.branch_name}",
+                    committed_at=reverted_at,
+                    expires_at=reverted_at + timedelta(
+                        days=self._commit_retention_days
+                    ),
+                    reversible=True,
+                    diff={
+                        "action": "revert",
+                        "reverts": record.commit_id,
+                        "original_diff": copy.deepcopy(record.diff),
+                    },
+                    reverts=record.commit_id,
+                )
+
+                # Capture the actual state after restoration.
+                after_revert_cookies = copy.deepcopy(
+                    self._client._cookies
+                )
+                after_revert_g = copy.deepcopy(
+                    self._trunk_g_snapshot
+                )
+                after_revert_adapter = copy.deepcopy(
+                    self.state_adapter.snapshot()
+                )
+
+                self._commit_history.append(revert_record)
+
+                self._commit_snapshots[reverted_id] = {
+                    # State before the compensating commit.
+                    "before_cookies": current_cookies,
+                    "before_g": current_g,
+                    "before_adapter": current_adapter,
+
+                    # State after the compensating commit.
+                    "after_cookies": after_revert_cookies,
+                    "after_g": after_revert_g,
+                    "after_adapter": after_revert_adapter,
+                }
+
+                self._reverted_commits.add(commit_id)
+
+                return {
+                    "success": True,
+                    "action": "revert",
+                    "commit_id": reverted_id,
+                    "reverted_commit_id": commit_id,
+                    "branch_id": record.branch_id,
+                    "branch_name": record.branch_name,
+                    "message": "Commit successfully reverted",
+                }
+
+    def get_commit_history(self) -> list[dict[str, Any]]:
+        """Return commit history, newest first."""
+        now = datetime.now(timezone.utc)
+
+        with self._commit_lock:
+            self._commit_history = [
+                record for record in self._commit_history
+                if record.expires_at > now
+            ]
+
+            active_ids = {record.commit_id for record in self._commit_history}
+            self._commit_snapshots = {
+                commit_id: snapshot
+                for commit_id, snapshot in self._commit_snapshots.items()
+                if commit_id in active_ids
+            }
+
+            return [
+                record.to_dict()
+                for record in reversed(self._commit_history)
+            ]
+
+
+    def get_commit(self, commit_id: str) -> dict[str, Any]:
+        """Return a single commit record by ID."""
+        with self._commit_lock:
+            for record in self._commit_history:
+                if record.commit_id == commit_id:
+                    if record.expires_at <= datetime.now(timezone.utc):
+                        raise CommitExpiredError(
+                            f"Commit {commit_id!r} has expired"
+                        )
+                    return record.to_dict()
+
+        raise ValueError(f"Commit not found: {commit_id!r}")
 
     def rewind(self, branch: str | Branch) -> None:
         """Restore a branch to its fork state (cookies, g, adapter, side effects).
