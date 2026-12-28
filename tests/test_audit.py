@@ -78,3 +78,19 @@ def test_render_and_authorize_are_fail_closed():
     assert authorize({"endpoint": "safe"}) is False
     assert authorize({"endpoint": "unknown"}) is False
     assert authorize({"endpoint": "not_registered"}) is False
+
+
+def test_audit_recognizes_configured_auth_decorator_source():
+    app = Flask(__name__)
+
+    def login_required(fn):
+        return fn
+
+    @app.get("/decorated")
+    @login_required
+    def decorated():
+        return {"ok": True}
+
+    result = audit_app(app, auth_decorators=["login_required"])
+    assert result[0]["authentication_detected"] is True
+    assert result[0]["status"] == "allow"
