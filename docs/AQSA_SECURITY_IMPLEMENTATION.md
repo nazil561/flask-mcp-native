@@ -1,0 +1,36 @@
+# Aqsa — Audit, Security, Identity & Context
+
+## Implemented modules
+
+- `flask_mcp_native/audit.py`: route/method/signature inspection, optional deep source scan, allow/review/deny findings, readable report, and fail-closed authorization callback.
+- `flask_mcp_native/cli.py`: `flask-mcp-audit --app module:app` CLI with deep scan, repeatable auth decorators, allow/deny endpoint patterns, table/JSON output, and file output.
+- `flask_mcp_native/auth.py`: `AgentIdentity`, `AgentAuthenticator`, API-key, HS256 JWT, timestamp-checked HMAC-SHA256, and WSGI mTLS authenticators.
+- `extension.py`: authenticator integration before authorization/rate limiting/mutation confirmation; verified identity is exposed as `ctx["agent_identity"]` and `g.mcp_agent_identity`; reserved identity context cannot be populated from an ordinary header; audit logs redact credential headers.
+
+## Authentication examples
+
+```python
+from flask_mcp_native import FlaskMCP, APIKeyAuthenticator
+
+mcp = FlaskMCP(
+    app,
+    include=["users.*"],
+    authenticator=APIKeyAuthenticator({"replace-with-secret": "worker-17"}),
+    authorize=lambda ctx: ctx["agent_identity"].subject == "worker-17",
+)
+```
+
+Use environment variables or a secret manager for credentials; never hard-code production secrets. JWT supports HS256 only and requires `exp`. HMAC signs the timestamp plus a canonicalized actual tool payload when invoked through `FlaskMCP`. WSGI mTLS requires the reverse proxy/WSGI server to validate the client certificate and populate trusted `SSL_CLIENT_VERIFY` and subject environ values; do not accept these values from HTTP headers.
+
+## Security notes
+
+- Route discovery remains deny-by-default unless an explicit include allowlist or intentional `expose_all=True` is configured. `expose_all=True` now emits a runtime warning.
+- Authentication failures return a generic 401 and do not disclose verifier details.
+- Authorization, rate-limit and mutation-confirmation hook exceptions fail closed with generic error messages.
+- Verified identity is reserved; `context_propagation` cannot map an untrusted header to `g.mcp_agent_identity`.
+- Credential-bearing headers are redacted from audit log entries.
+- mTLS verification is intended to be called at a trusted WSGI boundary with the actual WSGI environ.
+
+## Verification
+
+The code was syntax-compiled. Standalone smoke tests passed for API key, JWT, HMAC and mTLS authenticator primitives. Full pytest execution is still required in an environment with the project's declared dependencies (`flask`, `mcp`, `pytest`). The current build container does not have Flask/MCP installed and cannot reach package indexes, so the integrated test suite could not be executed here. Do not mark this workstream release-ready until CI passes.
