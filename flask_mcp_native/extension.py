@@ -11,12 +11,15 @@ import sys
 import threading
 import time
 import uuid
+import warnings
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Callable, Protocol, Type, runtime_checkable
 from urllib.parse import quote
 
 from flask import Flask
+
+from .auth import AgentIdentity, AuthenticationError
 
 try:
     from blinker import Namespace
@@ -500,6 +503,14 @@ def _sanitize_name(*parts: str) -> str:
     return name or "tool"
 
 
+def _safe_audit_headers(headers: Any) -> dict[str, str]:
+    """Return headers suitable for audit logs without credential material."""
+    if not isinstance(headers, dict):
+        return {}
+    sensitive = {"authorization", "proxy-authorization", "cookie", "set-cookie", "x-api-key", "api-key", "x-mcp-signature"}
+    return {str(k): ("[REDACTED]" if str(k).lower() in sensitive else str(v)) for k, v in headers.items()}
+
+
 def _json_safe(value: Any) -> Any:
     if value is None or isinstance(value, (str, int, float, bool)):
         return value
@@ -816,6 +827,7 @@ class FlaskMCP:
         max_response_bytes: int = 256_000,
         expose_all: bool = False,
         authorize: Callable[[dict[str, Any]], bool] | None = None,
+        authenticator: Any | None = None,
         rate_limit_per_minute: int | None = None,
         confirm_mutations: Callable[[dict[str, Any]], bool] | None = None,
         require_mutation_confirmation: bool = False,
@@ -872,6 +884,9 @@ class FlaskMCP:
         self._max_response_bytes = max(1024, int(max_response_bytes))
         self._expose_all = expose_all
         self._authorize = authorize
+        self._authenticator = authenticator
+        if expose_all:
+            warnings.warn("expose_all=True disables the explicit route allowlist; prefer include=[...]", RuntimeWarning, stacklevel=2)
         self._confirm_mutations = confirm_mutations
         self._require_mutation_confirmation = require_mutation_confirmation
         self._rate_limit_per_minute = rate_limit_per_minute
@@ -942,7 +957,7 @@ class FlaskMCP:
         if not hasattr(app, "extensions"):
             app.extensions = {}
         app.extensions["flask_mcp_native"] = self
-        if self._context_propagation:
+        if self._context_propagation or self._authenticator is not None:
             self._install_context_propagation(app)
         if self._hot_reload:
             self._install_hot_reload(app)
@@ -954,9 +969,18 @@ class FlaskMCP:
         def _flask_mcp_context_propagation():
             from flask import g, request
             for target, header_name in mapping.items():
+                # Verified identity is reserved and can never be populated from an untrusted header.
+                if target in {"g.mcp_agent_identity", "mcp_agent_identity"}:
+                    continue
                 value = request.headers.get(header_name)
                 attr = target[2:] if target.startswith("g.") else target
                 setattr(g, attr, value)
+
+            # This WSGI environ value is injected internally after authentication;
+            # never derive it from request headers.
+            identity = request.environ.get("flask_mcp_native.agent_identity")
+            if identity is not None:
+                g.mcp_agent_identity = identity
 
     def _url_map_signature(self, app: Flask) -> tuple:
         sig = []
@@ -1468,6 +1492,7 @@ class FlaskMCP:
                         "duration_ms": duration_ms,
                         "tokens": tokens,
                         "source": source,
+                        "auth_method": getattr(verified_identity, "method", None),
                         "error": bool(error),
                         "call": {
                             "path_kwargs": dict(path_kwargs),
@@ -1475,7 +1500,7 @@ class FlaskMCP:
                             "body": body,
                             "form": dict(form) if isinstance(form, dict) else form,
                             "data": data,
-                            "headers": dict(headers) if isinstance(headers, dict) else headers,
+                            "headers": _safe_audit_headers(headers),
                         },
                     }
                     otel_span.set_attribute("flask-mcp.duration_ms", duration_ms)
@@ -1487,9 +1512,33 @@ class FlaskMCP:
                     otel_span.end()
                     return out
 
+                # Authenticate before authorization, rate limiting, or mutation gates.
+                verified_identity = None
+                if self._authenticator is not None:
+                    try:
+                        auth_payload = _json.dumps({"method": m, "path": path, "query": qs, "body": body, "form": form, "data": data}, sort_keys=True, default=str)
+                        verified_identity = self._authenticator.authenticate(headers or {}, {"body": auth_payload})
+                        if not isinstance(verified_identity, AgentIdentity):
+                            raise AuthenticationError("Authenticator returned an invalid identity")
+                    except Exception:
+                        return finish({"error": True, "status_code": 401, "body": "Authentication failed"}, status_code=401, error=True)
+                ctx["agent_identity"] = verified_identity
+
                 policy_error = self._evaluate_policies(ctx)
                 if policy_error is not None:
                     return finish(policy_error, status_code=403, error=True)
+
+                # Authorization hook.
+                if self._authorize is not None:
+                    try:
+                        allowed = bool(self._authorize(ctx))
+                    except Exception as e:
+                        otel_span.set_attribute("flask-mcp.authorize.error", str(e))
+                        return finish({"error": True, "status_code": 403, "body": "Authorization check failed"}, status_code=403, error=True)
+                    if not allowed:
+                        otel_span.set_attribute("flask-mcp.authorize.blocked", True)
+                        return finish({"error": True, "status_code": 403, "body": "Not authorized"}, status_code=403, error=True)
+
 
                 # Rate limit (simple per-process per-minute window, or custom limiter).
                 if self._rate_limiter is not None:
@@ -1497,7 +1546,7 @@ class FlaskMCP:
                         allowed_rl = bool(self._rate_limiter(ctx))
                     except Exception as e:
                         otel_span.set_attribute("flask-mcp.rate_limiter.error", str(e))
-                        return finish({"error": True, "status_code": 429, "body": f"Rate limiter error: {e}"}, status_code=429, error=True)
+                        return finish({"error": True, "status_code": 429, "body": "Rate limiter unavailable"}, status_code=429, error=True)
                     if not allowed_rl:
                         otel_span.set_attribute("flask-mcp.rate_limiter.blocked", True)
                         return finish({"error": True, "status_code": 429, "body": "Rate limit exceeded"}, status_code=429, error=True)
@@ -1522,17 +1571,6 @@ class FlaskMCP:
                         otel_span.set_attribute("flask-mcp.rate_limiter.blocked", True)
                         return finish({"error": True, "status_code": 429, "body": "Rate limit exceeded"}, status_code=429, error=True)
 
-                # Authorization hook.
-                if self._authorize is not None:
-                    try:
-                        allowed = bool(self._authorize(ctx))
-                    except Exception as e:
-                        otel_span.set_attribute("flask-mcp.authorize.error", str(e))
-                        return finish({"error": True, "status_code": 403, "body": f"Authorization error: {e}"}, status_code=403, error=True)
-                    if not allowed:
-                        otel_span.set_attribute("flask-mcp.authorize.blocked", True)
-                        return finish({"error": True, "status_code": 403, "body": "Not authorized"}, status_code=403, error=True)
-
                 # Confirmation gate for mutating methods.
                 if m in ("POST", "PUT", "PATCH", "DELETE"):
                     if self._confirm_mutations is not None:
@@ -1540,7 +1578,7 @@ class FlaskMCP:
                             ok = bool(self._confirm_mutations(ctx))
                         except Exception as e:
                             otel_span.set_attribute("flask-mcp.confirm_mutations.error", str(e))
-                            return finish({"error": True, "status_code": 400, "body": f"Confirmation error: {e}"}, status_code=400, error=True)
+                            return finish({"error": True, "status_code": 400, "body": "Mutation confirmation failed"}, status_code=400, error=True)
                         if not ok:
                             otel_span.set_attribute("flask-mcp.confirm_mutations.blocked", True)
                             return finish({"error": True, "status_code": 400, "body": "Mutation not confirmed"}, status_code=400, error=True)
@@ -1564,6 +1602,8 @@ class FlaskMCP:
                     req_kwargs["data"] = data
                 if headers is not None:
                     req_kwargs["headers"] = headers
+                if verified_identity is not None:
+                    req_kwargs["environ_overrides"] = {"flask_mcp_native.agent_identity": verified_identity}
                 lock = branch._lock if branch is not None else self._client_lock
                 client = branch._client if branch is not None else (self._client or app.test_client())
                 branch_ctx = None

@@ -55,7 +55,8 @@ def audit_app(
     if not hasattr(app, "url_map") or not hasattr(app, "view_functions"):
         raise TypeError("audit_app expects a Flask application")
     known_auth = set(auth_decorators or ())
-    before_hooks = list(getattr(app, "before_request_funcs", {}).get(None, ()))
+    hook_groups = getattr(app, "before_request_funcs", {})
+    before_hooks = [hook for hooks in hook_groups.values() for hook in hooks]
     hook_names = {getattr(h, "__name__", type(h).__name__) for h in before_hooks}
     hook_auth = any(re.search(r"auth|login|permission|access|guard", name, re.I) for name in hook_names)
     results: list[dict[str, Any]] = []
@@ -72,7 +73,17 @@ def audit_app(
         except (TypeError, ValueError):
             signature = "<unavailable>"
         names = _decorator_names(view)
-        auth_found = bool(names & known_auth) or hook_auth
+        decorator_source = ""
+        if known_auth:
+            try:
+                decorator_source = inspect.getsource(view)
+            except (OSError, TypeError):
+                pass
+        source_has_auth_decorator = any(
+            re.search(r"@\s*" + re.escape(name) + r"\b", decorator_source)
+            for name in known_auth
+        )
+        auth_found = bool(names & known_auth) or source_has_auth_decorator or hook_auth
         reasons: list[str] = []
         risks: list[str] = []
         source = _source(view, deep)
