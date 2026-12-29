@@ -18,11 +18,12 @@ def test_audit_marks_unauthenticated_get_for_review():
     assert result[0]["authentication_detected"] is False
 
 
-def test_audit_recognizes_named_auth_hook():
+def test_authentication_like_hook_name_is_not_proof_of_authentication():
     app = Flask(__name__)
 
     @app.before_request
     def authentication_guard():
+        # A name that sounds security-related does not enforce authentication.
         return None
 
     @app.get("/private")
@@ -30,6 +31,22 @@ def test_audit_recognizes_named_auth_hook():
         return {"ok": True}
 
     result = audit_app(app)
+    assert result[0]["status"] == "review"
+    assert result[0]["authentication_detected"] is False
+
+
+def test_explicitly_configured_auth_hook_is_recognized():
+    app = Flask(__name__)
+
+    @app.before_request
+    def enforce_agent_auth():
+        return None
+
+    @app.get("/private")
+    def private():
+        return {"ok": True}
+
+    result = audit_app(app, auth_decorators=["enforce_agent_auth"])
     assert result[0]["status"] == "allow"
     assert result[0]["authentication_detected"] is True
 

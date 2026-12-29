@@ -70,3 +70,28 @@ def test_authorize_exception_fails_closed_without_leaking_exception():
     result = _call(_tool(mcp, "read"))
     assert result["status_code"] == 403
     assert "secret detail" not in result["body"]
+
+
+def test_mtls_authenticator_receives_trusted_wsgi_environ():
+    from flask_mcp_native.auth import WSGIMTLSAuthenticator
+
+    app = Flask(__name__)
+    trusted_environ = {
+        "SSL_CLIENT_VERIFY": "SUCCESS",
+        "SSL_CLIENT_S_DN": "CN=trusted-agent",
+        "PATH_INFO": "/must-not-be-forwarded",
+    }
+    mcp = FlaskMCP(
+        app,
+        include=["who"],
+        authenticator=WSGIMTLSAuthenticator(),
+        trusted_wsgi_environ=lambda: trusted_environ,
+    )
+
+    @app.get("/who")
+    def who():
+        return {"identity": g.mcp_agent_identity.subject}
+
+    mcp.discover()
+    result = _call(_tool(mcp, "who"))
+    assert result["identity"] == "CN=trusted-agent"

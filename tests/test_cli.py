@@ -34,3 +34,21 @@ def test_cli_deny_override_has_exit_code_two(monkeypatch):
     result = CliRunner().invoke(main, ["--app", "fake:app", "--deny", "health"])
     assert result.exit_code == 2
     assert "DENY" in result.output
+
+
+def test_cli_allow_override_cannot_bypass_detected_security_risk(monkeypatch):
+    app = Flask("cli-risk")
+    @app.get("/danger")
+    def danger():
+        import os
+        os.system("echo unsafe")
+        return {"ok": True}
+
+    import flask_mcp_native.cli as cli
+    monkeypatch.setattr(cli, "_load_app", lambda target: app)
+    result = CliRunner().invoke(
+        main, ["--app", "fake:app", "--deep", "--allow", "danger", "--output", "json"]
+    )
+    assert result.exit_code == 2
+    assert '"status": "deny"' in result.output
+    assert "Allow override ignored" in result.output
