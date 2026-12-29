@@ -14,7 +14,7 @@ import uuid
 import warnings
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, Callable, Protocol, Type, runtime_checkable
+from typing import Any, Callable, Mapping, Protocol, Type, runtime_checkable
 from urllib.parse import quote
 
 from flask import Flask
@@ -828,6 +828,7 @@ class FlaskMCP:
         expose_all: bool = False,
         authorize: Callable[[dict[str, Any]], bool] | None = None,
         authenticator: Any | None = None,
+        trusted_wsgi_environ: Mapping[str, Any] | Callable[[], Mapping[str, Any]] | None = None,
         rate_limit_per_minute: int | None = None,
         confirm_mutations: Callable[[dict[str, Any]], bool] | None = None,
         require_mutation_confirmation: bool = False,
@@ -885,6 +886,9 @@ class FlaskMCP:
         self._expose_all = expose_all
         self._authorize = authorize
         self._authenticator = authenticator
+        # This must be supplied by trusted deployment/middleware code, never
+        # copied from MCP request headers or tool arguments.
+        self._trusted_wsgi_environ = trusted_wsgi_environ
         if expose_all:
             warnings.warn("expose_all=True disables the explicit route allowlist; prefer include=[...]", RuntimeWarning, stacklevel=2)
         self._confirm_mutations = confirm_mutations
@@ -1517,7 +1521,25 @@ class FlaskMCP:
                 if self._authenticator is not None:
                     try:
                         auth_payload = _json.dumps({"method": m, "path": path, "query": qs, "body": body, "form": form, "data": data}, sort_keys=True, default=str)
-                        verified_identity = self._authenticator.authenticate(headers or {}, {"body": auth_payload})
+                        trusted_environ: dict[str, Any] = {"body": auth_payload}
+                        provider = self._trusted_wsgi_environ
+                        if provider is not None:
+                            supplied_environ = provider() if callable(provider) else provider
+                            if not isinstance(supplied_environ, Mapping):
+                                raise AuthenticationError("Trusted WSGI environ provider returned invalid data")
+                            # Pass only certificate-verification attributes needed
+                            # by WSGI mTLS; do not leak the complete server environ.
+                            certificate_keys = {
+                                "SSL_CLIENT_VERIFY", "SSL_CLIENT_S_DN",
+                                getattr(self._authenticator, "verify_key", "SSL_CLIENT_VERIFY"),
+                                getattr(self._authenticator, "subject_key", "SSL_CLIENT_S_DN"),
+                            }
+                            trusted_environ.update({
+                                key: supplied_environ[key]
+                                for key in certificate_keys
+                                if key in supplied_environ
+                            })
+                        verified_identity = self._authenticator.authenticate(headers or {}, trusted_environ)
                         if not isinstance(verified_identity, AgentIdentity):
                             raise AuthenticationError("Authenticator returned an invalid identity")
                     except Exception:

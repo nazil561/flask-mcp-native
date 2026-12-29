@@ -48,8 +48,14 @@ def main(app_target, deep, auth_decorators, allow_overrides, deny_overrides, out
             item["status"] = "deny"
             item["reasons"].append("Denied by CLI override")
         elif any(fnmatch.fnmatch(endpoint, pattern) for pattern in allow_overrides):
-            item["status"] = "allow"
-            item["reasons"].append("Allowed by CLI override")
+            if item.get("risks"):
+                # An explicit allow must never suppress detected dangerous behavior.
+                item["reasons"].append(
+                    "Allow override ignored because detected security risks cannot be overridden"
+                )
+            else:
+                item["status"] = "allow"
+                item["reasons"].append("Allowed by CLI override")
     report = json.dumps(audits, indent=2) if output.lower() == "json" else render_audit(audits)
     if output_file:
         output_file.write_text(report + "\n", encoding="utf-8")

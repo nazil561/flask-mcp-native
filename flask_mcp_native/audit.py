@@ -58,7 +58,9 @@ def audit_app(
     hook_groups = getattr(app, "before_request_funcs", {})
     before_hooks = [hook for hooks in hook_groups.values() for hook in hooks]
     hook_names = {getattr(h, "__name__", type(h).__name__) for h in before_hooks}
-    hook_auth = any(re.search(r"auth|login|permission|access|guard", name, re.I) for name in hook_names)
+    # A hook's function name is not evidence that it enforces authentication.
+    # Only an explicitly configured name is accepted as an authentication hook.
+    hook_auth = bool(hook_names & known_auth)
     results: list[dict[str, Any]] = []
 
     for rule in sorted(app.url_map.iter_rules(), key=lambda r: (r.rule, r.endpoint)):
