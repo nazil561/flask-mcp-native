@@ -34,3 +34,22 @@ Use environment variables or a secret manager for credentials; never hard-code p
 ## Verification
 
 The code was syntax-compiled. Standalone smoke tests passed for API key, JWT, HMAC and mTLS authenticator primitives. Full pytest execution is still required in an environment with the project's declared dependencies (`flask`, `mcp`, `pytest`). The current build container does not have Flask/MCP installed and cannot reach package indexes, so the integrated test suite could not be executed here. Do not mark this workstream release-ready until CI passes.
+
+
+## Security review follow-up (2026-12-29)
+
+- **Trusted WSGI mTLS integration:** `FlaskMCP` accepts an optional
+  `trusted_wsgi_environ` mapping or zero-argument provider. This value must be
+  supplied by trusted deployment/middleware code; it is never read from MCP
+  headers or tool arguments. Only the certificate verification and subject
+  fields configured on the authenticator are forwarded to authentication.
+  Configure it with the trusted WSGI environ at the MCP transport boundary.
+- **Conservative audit authentication detection:** before-request hook names
+  are no longer treated as authentication evidence by keyword. A hook is
+  recognized only when its exact name is explicitly listed in
+  `auth_decorators`.
+- **CLI allow override:** `--allow` cannot change a route with detected
+  security risks from `deny` to `allow`; the report records that the override
+  was ignored.
+- Added regression tests for all three review findings, including integrated
+  mTLS identity propagation through `FlaskMCP`.
