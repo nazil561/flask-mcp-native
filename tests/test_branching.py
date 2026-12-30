@@ -194,7 +194,8 @@ def test_state_adapter_snapshot_restore_and_apply():
     committed = mcp.branch("sim-7")
     mcp.commit(committed.id)
     assert adapter.applies == 1
-    assert adapter.snapshots == 2
+    # Two branch snapshots plus one pre-commit rollback snapshot.
+    assert adapter.snapshots == 3
 
 
 def test_side_effect_interceptor_records_replays_and_discards():

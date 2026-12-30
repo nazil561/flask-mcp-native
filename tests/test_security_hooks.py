@@ -133,14 +133,14 @@ def test_custom_api_key_and_hmac_headers_are_redacted_from_audit_log():
         def authenticate(self, headers, environ=None):
             return AgentIdentity("agent", method="custom-hmac")
 
-    mcp2 = FlaskMCP(app2, include=["who"], authenticator=HeaderAuthenticator(), audit_log=events2.append)
+    mcp2 = FlaskMCP(app2, include=["who2"], authenticator=HeaderAuthenticator(), audit_log=events2.append)
 
     @app2.get("/who")
     def who2():
         return {"ok": True}
 
     mcp2.discover()
-    _call(_tool(mcp2, "who"), headers={"X-Custom-Time": stamp, "X-Custom-Proof": "signature-secret"})
+    _call(_tool(mcp2, "who2"), headers={"X-Custom-Time": stamp, "X-Custom-Proof": "signature-secret"})
     logged2 = events2[-1]["call"]["headers"]
     assert logged2["X-Custom-Time"] == "[REDACTED]"
     assert logged2["X-Custom-Proof"] == "[REDACTED]"
