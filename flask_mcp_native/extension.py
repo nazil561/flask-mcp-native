@@ -1621,6 +1621,17 @@ class FlaskMCP:
                 if policy_error is not None:
                     return finish(policy_error, status_code=403, error=True)
 
+                # Authorization hook.
+                if self._authorize is not None:
+                    try:
+                        allowed = bool(self._authorize(ctx))
+                    except Exception as e:
+                        otel_span.set_attribute("flask-mcp.authorize.error", str(e))
+                        return finish({"error": True, "status_code": 403, "body": "Authorization failed"}, status_code=403, error=True)
+                    if not allowed:
+                        otel_span.set_attribute("flask-mcp.authorize.blocked", True)
+                        return finish({"error": True, "status_code": 403, "body": "Not authorized"}, status_code=403, error=True)
+
                 # Rate limit (simple per-process per-minute window, or custom limiter).
                 if self._rate_limiter is not None:
                     try:
@@ -1651,17 +1662,6 @@ class FlaskMCP:
                     if over:
                         otel_span.set_attribute("flask-mcp.rate_limiter.blocked", True)
                         return finish({"error": True, "status_code": 429, "body": "Rate limit exceeded"}, status_code=429, error=True)
-
-                # Authorization hook.
-                if self._authorize is not None:
-                    try:
-                        allowed = bool(self._authorize(ctx))
-                    except Exception as e:
-                        otel_span.set_attribute("flask-mcp.authorize.error", str(e))
-                        return finish({"error": True, "status_code": 403, "body": f"Authorization error: {e}"}, status_code=403, error=True)
-                    if not allowed:
-                        otel_span.set_attribute("flask-mcp.authorize.blocked", True)
-                        return finish({"error": True, "status_code": 403, "body": "Not authorized"}, status_code=403, error=True)
 
                 # Confirmation gate for mutating methods.
                 if m in ("POST", "PUT", "PATCH", "DELETE"):
