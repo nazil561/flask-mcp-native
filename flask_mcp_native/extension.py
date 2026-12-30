@@ -13,10 +13,13 @@ import time
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from typing import Any, Callable, Mapping, Protocol, Type, runtime_checkable
 from typing import Any, Callable, Protocol, Type, runtime_checkable
 from urllib.parse import quote
 
 from flask import Flask
+
+from .auth import AgentIdentity, AuthenticationError
 
 try:
     from blinker import Namespace
@@ -500,6 +503,28 @@ def _sanitize_name(*parts: str) -> str:
     return name or "tool"
 
 
+def _safe_audit_headers(headers: Any, authenticator: Any = None) -> dict[str, str]:
+    """Redact standard and configured credential headers before audit logging."""
+    if not isinstance(headers, Mapping):
+        return {}
+    sensitive = {
+        "authorization", "proxy-authorization", "cookie", "set-cookie",
+        "x-api-key", "api-key", "x-mcp-signature",
+    }
+    if authenticator is not None:
+        for attribute in (
+            "header", "api_key_header", "credential_header",
+            "timestamp_header", "signature_header",
+        ):
+            value = getattr(authenticator, attribute, None)
+            if isinstance(value, str) and value.strip():
+                sensitive.add(value.strip().lower())
+    return {
+        str(key): ("[REDACTED]" if str(key).lower() in sensitive else str(value))
+        for key, value in headers.items()
+    }
+
+
 def _json_safe(value: Any) -> Any:
     if value is None or isinstance(value, (str, int, float, bool)):
         return value
@@ -806,6 +831,8 @@ class CommitExpiredError(RuntimeError):
     """Raised when a commit is too old to undo or revert."""
 
 
+
+
 @dataclass(frozen=True)
 class CommitRecord:
     """Immutable metadata for a successful branch commit or revert."""
@@ -864,6 +891,8 @@ class FlaskMCP:
         max_response_bytes: int = 256_000,
         expose_all: bool = False,
         authorize: Callable[[dict[str, Any]], bool] | None = None,
+        authenticator: Any | None = None,
+        trusted_wsgi_environ: Mapping[str, Any] | Callable[[], Mapping[str, Any]] | None = None,
         rate_limit_per_minute: int | None = None,
         confirm_mutations: Callable[[dict[str, Any]], bool] | None = None,
         require_mutation_confirmation: bool = False,
@@ -921,6 +950,9 @@ class FlaskMCP:
         self._max_response_bytes = max(1024, int(max_response_bytes))
         self._expose_all = expose_all
         self._authorize = authorize
+        self._authenticator = authenticator
+        # Only deployment/middleware-provided WSGI values are trusted for mTLS.
+        self._trusted_wsgi_environ = trusted_wsgi_environ
         self._confirm_mutations = confirm_mutations
         self._require_mutation_confirmation = require_mutation_confirmation
         self._rate_limit_per_minute = rate_limit_per_minute
@@ -1006,7 +1038,7 @@ class FlaskMCP:
         if not hasattr(app, "extensions"):
             app.extensions = {}
         app.extensions["flask_mcp_native"] = self
-        if self._context_propagation:
+        if self._context_propagation or self._authenticator is not None:
             self._install_context_propagation(app)
         if self._hot_reload:
             self._install_hot_reload(app)
@@ -1018,9 +1050,15 @@ class FlaskMCP:
         def _flask_mcp_context_propagation():
             from flask import g, request
             for target, header_name in mapping.items():
+                # A caller-supplied header can never set the verified identity.
+                if target in {"g.mcp_agent_identity", "mcp_agent_identity"}:
+                    continue
                 value = request.headers.get(header_name)
                 attr = target[2:] if target.startswith("g.") else target
                 setattr(g, attr, value)
+            identity = request.environ.get("flask_mcp_native.agent_identity")
+            if identity is not None:
+                g.mcp_agent_identity = identity
 
     def _url_map_signature(self, app: Flask) -> tuple:
         sig = []
@@ -1489,6 +1527,7 @@ class FlaskMCP:
                 #       g.mcp_agent = ctx.get("headers", {}).get("X-Agent-Id")
                 #       return True
 
+                verified_identity = None
                 ctx = {
                     "tool": tool_name_for_ctx,
                     "method": m,
@@ -1532,6 +1571,7 @@ class FlaskMCP:
                         "duration_ms": duration_ms,
                         "tokens": tokens,
                         "source": source,
+                        "auth_method": getattr(verified_identity, "method", None),
                         "error": bool(error),
                         "call": {
                             "path_kwargs": dict(path_kwargs),
@@ -1539,7 +1579,7 @@ class FlaskMCP:
                             "body": body,
                             "form": dict(form) if isinstance(form, dict) else form,
                             "data": data,
-                            "headers": dict(headers) if isinstance(headers, dict) else headers,
+                            "headers": _safe_audit_headers(headers, self._authenticator),
                         },
                     }
                     otel_span.set_attribute("flask-mcp.duration_ms", duration_ms)
@@ -1551,9 +1591,49 @@ class FlaskMCP:
                     otel_span.end()
                     return out
 
+                # Authenticate before policy, authorization, rate limiting, and mutation gates.
+                if self._authenticator is not None:
+                    try:
+                        auth_payload = _json.dumps(
+                            {"method": m, "path": path, "query": qs, "body": body, "form": form, "data": data},
+                            sort_keys=True, default=str,
+                        )
+                        trusted_environ: dict[str, Any] = {"body": auth_payload}
+                        provider = self._trusted_wsgi_environ
+                        if provider is not None:
+                            supplied_environ = provider() if callable(provider) else provider
+                            if not isinstance(supplied_environ, Mapping):
+                                raise AuthenticationError("Trusted WSGI environ provider returned invalid data")
+                            certificate_keys = {
+                                "SSL_CLIENT_VERIFY", "SSL_CLIENT_S_DN",
+                                getattr(self._authenticator, "verify_key", "SSL_CLIENT_VERIFY"),
+                                getattr(self._authenticator, "subject_key", "SSL_CLIENT_S_DN"),
+                            }
+                            trusted_environ.update({
+                                key: supplied_environ[key]
+                                for key in certificate_keys if key in supplied_environ
+                            })
+                        verified_identity = self._authenticator.authenticate(headers or {}, trusted_environ)
+                        if not isinstance(verified_identity, AgentIdentity):
+                            raise AuthenticationError("Authenticator returned an invalid identity")
+                    except Exception:
+                        return finish({"error": True, "status_code": 401, "body": "Authentication failed"}, status_code=401, error=True)
+                ctx["agent_identity"] = verified_identity
+
                 policy_error = self._evaluate_policies(ctx)
                 if policy_error is not None:
                     return finish(policy_error, status_code=403, error=True)
+
+                # Authorization hook.
+                if self._authorize is not None:
+                    try:
+                        allowed = bool(self._authorize(ctx))
+                    except Exception as e:
+                        otel_span.set_attribute("flask-mcp.authorize.error", str(e))
+                        return finish({"error": True, "status_code": 403, "body": "Authorization failed"}, status_code=403, error=True)
+                    if not allowed:
+                        otel_span.set_attribute("flask-mcp.authorize.blocked", True)
+                        return finish({"error": True, "status_code": 403, "body": "Not authorized"}, status_code=403, error=True)
 
                 # Rate limit (simple per-process per-minute window, or custom limiter).
                 if self._rate_limiter is not None:
@@ -1586,17 +1666,6 @@ class FlaskMCP:
                         otel_span.set_attribute("flask-mcp.rate_limiter.blocked", True)
                         return finish({"error": True, "status_code": 429, "body": "Rate limit exceeded"}, status_code=429, error=True)
 
-                # Authorization hook.
-                if self._authorize is not None:
-                    try:
-                        allowed = bool(self._authorize(ctx))
-                    except Exception as e:
-                        otel_span.set_attribute("flask-mcp.authorize.error", str(e))
-                        return finish({"error": True, "status_code": 403, "body": f"Authorization error: {e}"}, status_code=403, error=True)
-                    if not allowed:
-                        otel_span.set_attribute("flask-mcp.authorize.blocked", True)
-                        return finish({"error": True, "status_code": 403, "body": "Not authorized"}, status_code=403, error=True)
-
                 # Confirmation gate for mutating methods.
                 if m in ("POST", "PUT", "PATCH", "DELETE"):
                     if self._confirm_mutations is not None:
@@ -1628,6 +1697,8 @@ class FlaskMCP:
                     req_kwargs["data"] = data
                 if headers is not None:
                     req_kwargs["headers"] = headers
+                if verified_identity is not None:
+                    req_kwargs["environ_overrides"] = {"flask_mcp_native.agent_identity": verified_identity}
                 lock = (
                     branch._lock
                     if branch is not None
