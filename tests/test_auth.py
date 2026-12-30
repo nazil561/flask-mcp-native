@@ -80,3 +80,12 @@ def test_hmac_prefers_trusted_request_body_context():
             {"X-MCP-Timestamp": stamp, "X-MCP-Signature": sig, "X-MCP-Body": forged_header_body},
             {"body": forged_header_body},
         )
+
+@pytest.mark.parametrize("claim,value", [("exp", "not-a-number"), ("exp", None), ("nbf", "bad"), ("nbf", [])])
+def test_jwt_malformed_exp_and_nbf_raise_authentication_error(claim, value):
+    claims = {"sub": "agent", "exp": int(time.time()) + 60}
+    claims[claim] = value
+    auth = JWTAuthenticator("secret")
+    token = _jwt("secret", claims)
+    with pytest.raises(AuthenticationError):
+        auth.authenticate({"Authorization": f"Bearer {token}"})

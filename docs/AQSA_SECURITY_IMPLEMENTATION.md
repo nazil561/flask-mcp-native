@@ -53,3 +53,10 @@ The code was syntax-compiled. Standalone smoke tests passed for API key, JWT, HM
   was ignored.
 - Added regression tests for all three review findings, including integrated
   mTLS identity propagation through `FlaskMCP`.
+
+## Reviewer follow-up fixes
+
+- Merged the security integration into the current `dev`-branch `extension.py` baseline while retaining its existing commit-history and trunk Flask-context changes.
+- Audit events redact the configured API-key header and configured HMAC timestamp/signature headers, in addition to standard credential headers.
+- JWT `exp` and `nbf` claims are validated defensively; malformed values raise `AuthenticationError` rather than leaking `ValueError`, `TypeError`, or `OverflowError`.
+- Added regression tests for custom credential-header redaction and malformed JWT time claims.

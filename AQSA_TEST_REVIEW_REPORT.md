@@ -58,3 +58,11 @@ Validation in the current editing environment:
 - Full pytest collection was attempted but could not run because Flask is not
   installed in this environment (`ModuleNotFoundError: flask`). Run the full
   project test suite in GitHub Actions after pushing these changes.
+
+## Additional reviewer follow-up
+
+- Integrated the security hooks into the uploaded `dev` branch `extension.py` baseline, preserving the dev-only commit history/revert and trunk `g` state features.
+- Added redaction for configured API-key and HMAC credential headers in audit event payloads.
+- Added defensive JWT NumericDate validation for malformed `exp` and `nbf` claims.
+- Added regression tests for these cases.
+- Local full pytest execution could not be completed in this environment because Flask and the project dependencies are not installed and package installation cannot reach the package index. GitHub Actions must be used for the authoritative full CI matrix.

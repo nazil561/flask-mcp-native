@@ -95,3 +95,53 @@ def test_mtls_authenticator_receives_trusted_wsgi_environ():
     mcp.discover()
     result = _call(_tool(mcp, "who"))
     assert result["identity"] == "CN=trusted-agent"
+
+
+def test_custom_api_key_and_hmac_headers_are_redacted_from_audit_log():
+    from flask_mcp_native.auth import APIKeyAuthenticator, HMACAuthenticator
+    import hashlib
+    import hmac as hmac_module
+    import time
+
+    app = Flask(__name__)
+    events = []
+    auth = APIKeyAuthenticator({"top-secret": "agent"}, header="X-Company-Credential")
+    mcp = FlaskMCP(app, include=["who"], authenticator=auth, audit_log=events.append)
+
+    @app.get("/who")
+    def who():
+        return {"ok": True}
+
+    mcp.discover()
+    _call(_tool(mcp, "who"), headers={"X-Company-Credential": "top-secret"})
+    logged = events[-1]["call"]["headers"]
+    assert logged["X-Company-Credential"] == "[REDACTED]"
+    assert "top-secret" not in str(logged)
+
+    # HMAC header names are configurable too; both timestamp and signature
+    # are credentials and must be hidden from audit output.
+    app2 = Flask(__name__)
+    events2 = []
+    secret = b"shared-secret"
+    stamp = str(int(time.time()))
+    body = '{"method":"GET","path":"/who","query":{},"body":null,"form":null,"data":null}'
+    # The extension signs its canonical auth payload; exercise redaction directly
+    # through a recording authenticator while still using configured header names.
+    class HeaderAuthenticator:
+        timestamp_header = "X-Custom-Time"
+        signature_header = "X-Custom-Proof"
+        def authenticate(self, headers, environ=None):
+            return AgentIdentity("agent", method="custom-hmac")
+
+    mcp2 = FlaskMCP(app2, include=["who"], authenticator=HeaderAuthenticator(), audit_log=events2.append)
+
+    @app2.get("/who")
+    def who2():
+        return {"ok": True}
+
+    mcp2.discover()
+    _call(_tool(mcp2, "who"), headers={"X-Custom-Time": stamp, "X-Custom-Proof": "signature-secret"})
+    logged2 = events2[-1]["call"]["headers"]
+    assert logged2["X-Custom-Time"] == "[REDACTED]"
+    assert logged2["X-Custom-Proof"] == "[REDACTED]"
+    assert "signature-secret" not in str(logged2)

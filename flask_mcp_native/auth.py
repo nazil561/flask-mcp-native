@@ -142,9 +142,18 @@ class JWTAuthenticator:
         if not hmac.compare_digest(expected, supplied):
             raise AuthenticationError("Invalid JWT signature")
         now = int(time.time())
-        if "exp" not in claims or int(claims["exp"]) < now - self.leeway_seconds:
+        if not isinstance(claims, dict):
+            raise AuthenticationError("Malformed JWT claims")
+        try:
+            if "exp" not in claims:
+                raise AuthenticationError("JWT expired or missing exp")
+            exp = int(claims["exp"])
+            nbf = int(claims["nbf"]) if "nbf" in claims else None
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise AuthenticationError("Malformed JWT exp or nbf claim") from exc
+        if exp < now - self.leeway_seconds:
             raise AuthenticationError("JWT expired or missing exp")
-        if "nbf" in claims and int(claims["nbf"]) > now + self.leeway_seconds:
+        if nbf is not None and nbf > now + self.leeway_seconds:
             raise AuthenticationError("JWT is not yet valid")
         if self.issuer is not None and claims.get("iss") != self.issuer:
             raise AuthenticationError("Invalid JWT issuer")
