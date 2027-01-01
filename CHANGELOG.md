@@ -5,6 +5,7 @@ All notable changes to this project are documented in this file.
 ## Unreleased
 
 ### Added
+- Metadata-only SIEM JSONL telemetry with trace IDs, payload hashes, security-hook/policy decisions, auth method, branch/commit IDs, replay flags, stderr fallback, and optional OpenTelemetry `mcp.*` spans.
 - Blueprint-native namespacing, glob include/exclude, MethodView grouping, custom URL converter support, WSGI middleware awareness, and route-map hot reload with a Blinker `flask-mcp-routes-changed` signal.
 - Agent context propagation from selected headers into `flask.g`.
 - Multi-ecosystem schema providers: `PydanticSchemaProvider`, `MarshmallowSchemaProvider`, `SmorestSchemaProvider`, `RestxSchemaProvider`, `DocstringSchemaProvider`, and `TypeHintSchemaProvider`.
@@ -12,6 +13,8 @@ All notable changes to this project are documented in this file.
 - Brand assets: `logo.svg` and `docs/banner.svg`.
 
 ### Fixed
+- Redacted common secret fields from recorded/audit payloads and prevented hook exception details from leaking through policy, rate-limit, or mutation-confirmation errors.
+- Required explicit `allow_mutations=True` before replaying mutating or unknown recorded operations.
 - Removed UTF-8 BOM from the core extension module.
 - Replaced the broken OpenTelemetry stub with no-op-safe span handling.
 - Fixed undefined-name collision in namespaced tool naming.

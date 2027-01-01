@@ -183,3 +183,8 @@ flowchart TD
     N --> O["9. Token & Byte Budgeting (max_response_tokens / max_response_bytes)"]
     O --> P["10. Branch Diff (if branch) + Telemetry Span + Audit Log"]
     P --> Q["MCP Tool Result returned to Client"]
+
+
+## SIEM Telemetry
+
+Enable metadata-only JSONL telemetry with `FlaskMCP(..., telemetry=True)`. Events are written to stderr; pass a callable sink with `telemetry=events.append` to receive structured events. A failed custom sink falls back to stderr. Telemetry records trace IDs, payload hashes, hook/policy decisions, auth method, branch/commit IDs and replay flags without copying request bodies or credentials. Install optional OpenTelemetry API support with `pip install flask-mcp-native[telemetry]`.
