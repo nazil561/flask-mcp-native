@@ -1063,3 +1063,53 @@ def test_restx_schema_provider_reads_apidoc_expect():
     meta = next(t for t in mcp.list_tools() if t.get("endpoint") == "restx_view")
     assert meta["schema_provider"] == "restx"
     assert "id" in meta["input_schema"]["properties"]
+
+
+def test_context_propagation_works_with_flask_login_required_and_current_user():
+    import pytest
+    flask_login = pytest.importorskip("flask_login")
+    from flask import g, request, session
+
+    app = Flask(__name__)
+    app.secret_key = "test-secret"
+
+    class User(flask_login.UserMixin):
+        def __init__(self, user_id):
+            self.id = user_id
+
+    # Set the test session before Flask-Login's user-loading hook runs.
+    @app.before_request
+    def set_test_user():
+        user_id = request.headers.get("X-Test-User")
+        if user_id:
+            session["_user_id"] = user_id
+            session["_fresh"] = True
+
+    login_manager = flask_login.LoginManager(app)
+    login_manager.user_loader(lambda user_id: User(user_id))
+
+    @app.get("/private-context")
+    @flask_login.login_required
+    def private_context():
+        return {"user": flask_login.current_user.get_id(), "agent": g.mcp_agent}
+
+    mcp = FlaskMCP(app, include=["private_context"], context_propagation={"g.mcp_agent": "X-Agent"})
+    mcp.discover()
+    result = _call(_tools(mcp)["private_context"], headers={"X-Test-User": "alice", "X-Agent": "agent-7"})
+    assert result == {"user": "alice", "agent": "agent-7"}
+
+
+def test_replay_of_mutating_route_requires_explicit_opt_in():
+    app = Flask(__name__)
+    mcp = FlaskMCP(app, auto_discover=False, expose_all=True, read_only=False, record_calls=True)
+
+    @app.post("/mutate")
+    def mutate():
+        return {"ok": True}
+
+    mcp.discover()
+    tool = _tools(mcp)["mutate"]
+    assert _call(tool, body={"value": 1}) == {"ok": True}
+    with pytest.raises(PermissionError, match="allow_mutations=True"):
+        asyncio.run(mcp.replay())
+    assert asyncio.run(mcp.replay(allow_mutations=True)) == {"ok": True}
