@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+from contextvars import ContextVar
+import hashlib
 import copy
 import fnmatch
 import importlib
@@ -11,12 +13,18 @@ import sys
 import threading
 import time
 import uuid
+import warnings
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Any, Callable, Protocol, Type, runtime_checkable
+from typing import Any, Callable, Mapping, Protocol, Type, runtime_checkable
 from urllib.parse import quote
 
 from flask import Flask
+
+from .auth import AgentIdentity, AuthenticationError
+from .telemetry import JSONLTelemetry, siem_event
+
+_REPLAY_CONTEXT: ContextVar[bool] = ContextVar("flask_mcp_replay", default=False)
 
 try:
     from blinker import Namespace
@@ -500,6 +508,41 @@ def _sanitize_name(*parts: str) -> str:
     return name or "tool"
 
 
+def _safe_audit_headers(headers: Any, authenticator: Any = None) -> dict[str, str]:
+    """Redact standard and configured credential headers before audit logging."""
+    if not isinstance(headers, Mapping):
+        return {}
+    sensitive = {
+        "authorization", "proxy-authorization", "cookie", "set-cookie",
+        "x-api-key", "api-key", "x-mcp-signature",
+    }
+    if authenticator is not None:
+        for attribute in (
+            "header", "api_key_header", "credential_header",
+            "timestamp_header", "signature_header",
+        ):
+            value = getattr(authenticator, attribute, None)
+            if isinstance(value, str) and value.strip():
+                sensitive.add(value.strip().lower())
+    return {
+        str(key): ("[REDACTED]" if str(key).lower() in sensitive else str(value))
+        for key, value in headers.items()
+    }
+
+
+def _safe_audit_value(value: Any) -> Any:
+    """Recursively redact common secret-bearing fields before audit/recording."""
+    sensitive = {"password", "passwd", "secret", "token", "api_key", "apikey", "access_token", "refresh_token", "authorization", "client_secret", "signature", "credential"}
+    if isinstance(value, Mapping):
+        return {
+            str(key): ("[REDACTED]" if str(key).lower().replace("-", "_") in sensitive else _safe_audit_value(item))
+            for key, item in value.items()
+        }
+    if isinstance(value, (list, tuple)):
+        return [_safe_audit_value(item) for item in value]
+    return value
+
+
 def _json_safe(value: Any) -> Any:
     if value is None or isinstance(value, (str, int, float, bool)):
         return value
@@ -806,6 +849,8 @@ class CommitExpiredError(RuntimeError):
     """Raised when a commit is too old to undo or revert."""
 
 
+
+
 @dataclass(frozen=True)
 class CommitRecord:
     """Immutable metadata for a successful branch commit or revert."""
@@ -864,6 +909,8 @@ class FlaskMCP:
         max_response_bytes: int = 256_000,
         expose_all: bool = False,
         authorize: Callable[[dict[str, Any]], bool] | None = None,
+        authenticator: Any | None = None,
+        trusted_wsgi_environ: Mapping[str, Any] | Callable[[], Mapping[str, Any]] | None = None,
         rate_limit_per_minute: int | None = None,
         confirm_mutations: Callable[[dict[str, Any]], bool] | None = None,
         require_mutation_confirmation: bool = False,
@@ -878,6 +925,7 @@ class FlaskMCP:
         token_budget_per_tool: dict[str, int] | None = None,
         policies: list[dict[str, Any]] | None = None,
         audit_log: bool | Callable[[dict[str, Any]], None] = False,
+        telemetry: bool | Callable[[dict[str, Any]], None] = False,
         mode: str = "live",
         fixtures: dict[str, Any] | None = None,
         record_calls: bool = False,
@@ -920,7 +968,16 @@ class FlaskMCP:
         self._read_only = read_only
         self._max_response_bytes = max(1024, int(max_response_bytes))
         self._expose_all = expose_all
+        if expose_all:
+            warnings.warn(
+                "FlaskMCP(expose_all=True) exposes every eligible route; prefer an explicit include allowlist.",
+                UserWarning,
+                stacklevel=2,
+            )
         self._authorize = authorize
+        self._authenticator = authenticator
+        # Only deployment/middleware-provided WSGI values are trusted for mTLS.
+        self._trusted_wsgi_environ = trusted_wsgi_environ
         self._confirm_mutations = confirm_mutations
         self._require_mutation_confirmation = require_mutation_confirmation
         self._rate_limit_per_minute = rate_limit_per_minute
@@ -952,6 +1009,7 @@ class FlaskMCP:
         self._token_budget_per_tool = dict(token_budget_per_tool or {})
         self._policies = list(policies or [])
         self._audit_log = audit_log
+        self._telemetry = JSONLTelemetry(telemetry if callable(telemetry) else None) if telemetry else None
         self._mode = (mode or "live").lower()
         if self._mode not in {"live", "mock"}:
             raise ValueError("mode must be 'live' or 'mock'")
@@ -1006,7 +1064,7 @@ class FlaskMCP:
         if not hasattr(app, "extensions"):
             app.extensions = {}
         app.extensions["flask_mcp_native"] = self
-        if self._context_propagation:
+        if self._context_propagation or self._authenticator is not None:
             self._install_context_propagation(app)
         if self._hot_reload:
             self._install_hot_reload(app)
@@ -1018,9 +1076,15 @@ class FlaskMCP:
         def _flask_mcp_context_propagation():
             from flask import g, request
             for target, header_name in mapping.items():
+                # A caller-supplied header can never set the verified identity.
+                if target in {"g.mcp_agent_identity", "mcp_agent_identity"}:
+                    continue
                 value = request.headers.get(header_name)
                 attr = target[2:] if target.startswith("g.") else target
                 setattr(g, attr, value)
+            identity = request.environ.get("flask_mcp_native.agent_identity")
+            if identity is not None:
+                g.mcp_agent_identity = identity
 
     def _url_map_signature(self, app: Flask) -> tuple:
         sig = []
@@ -1070,6 +1134,7 @@ class FlaskMCP:
         """Return an error dict when a policy denies the call, else None."""
         tool = str(ctx.get("tool", ""))
         method = str(ctx.get("method", ""))
+        ctx.setdefault("policies_applied", [])
         for index, policy in enumerate(self._policies):
             if not isinstance(policy, dict):
                 continue
@@ -1088,7 +1153,7 @@ class FlaskMCP:
                     return {
                         "error": True,
                         "status_code": 400,
-                        "body": f"Policy error: {e}",
+                        "body": "Policy evaluation failed",
                         "policy_index": index,
                     }
             action = policy.get("action")
@@ -1100,8 +1165,11 @@ class FlaskMCP:
                 else:
                     action = "deny"
             action = str(action).lower()
+            ctx["policies_applied"].append({"index": index, "action": action})
             if action == "allow":
                 return None
+            if action not in {"allow", "deny"}:
+                action = "deny"
             if action == "deny":
                 return {
                     "error": True,
@@ -1139,7 +1207,24 @@ class FlaskMCP:
         except Exception:
             return True, fixture
 
+    def _emit_telemetry_event(self, event: str, **fields: Any) -> None:
+        if self._telemetry is None:
+            return
+        payload = _json.dumps(fields, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
+        record = {
+            "event": event,
+            "trace_id": uuid.uuid4().hex,
+            "payload_sha256": hashlib.sha256(payload).hexdigest(),
+            "hook_decisions": [],
+            "policies_applied": [],
+            "replay_flags": {"is_replay": False},
+            **fields,
+        }
+        self._telemetry.emit(siem_event(record))
+
     def _emit_audit(self, entry: dict[str, Any]) -> None:
+        if self._telemetry is not None:
+            self._telemetry.emit(siem_event(entry))
         if not self._audit_log:
             return
         try:
@@ -1478,7 +1563,7 @@ class FlaskMCP:
                     "flask-mcp.method": m,
                     "flask-mcp.rule": rule_str,
                 }
-                span = _start_otel_span(f"flask-mcp.tool.{tool_name_for_ctx}", span_attributes)
+                span = _start_otel_span(f"mcp.tool.{tool_name_for_ctx}", span_attributes)
                 otel_span = _otel_span_wrapper(span)
 
                 # Headers are available in ctx for auth hooks to use.
@@ -1489,6 +1574,7 @@ class FlaskMCP:
                 #       g.mcp_agent = ctx.get("headers", {}).get("X-Agent-Id")
                 #       return True
 
+                verified_identity = None
                 ctx = {
                     "tool": tool_name_for_ctx,
                     "method": m,
@@ -1501,6 +1587,9 @@ class FlaskMCP:
                     "form": form,
                     "data": data,
                     "headers": headers,
+                    "branch_id": branch.id if branch is not None else None,
+                    "hook_decisions": [],
+                    "policies_applied": [],
                 }
 
                 def finish(out: Any, *, status_code: int | None = None, error: bool = False, source: str = "live") -> Any:
@@ -1523,7 +1612,15 @@ class FlaskMCP:
                     if status_code is None:
                         status_code = int(out.get("status_code", 200)) if isinstance(out, dict) else 200
                     duration_ms = round((time.monotonic() - t0) * 1000, 3)
+                    canonical_payload = _json.dumps(
+                        {"method": m, "path": path, "query": qs, "body": body, "form": form, "data": data},
+                        sort_keys=True, separators=(",", ":"), default=str,
+                    ).encode("utf-8")
+                    replaying = _REPLAY_CONTEXT.get()
                     entry = {
+                        "event": "mcp.tool.call",
+                        "trace_id": uuid.uuid4().hex,
+                        "payload_sha256": hashlib.sha256(canonical_payload).hexdigest(),
                         "tool": tool_name_for_ctx,
                         "method": m,
                         "endpoint": rule.endpoint,
@@ -1531,18 +1628,28 @@ class FlaskMCP:
                         "status_code": status_code,
                         "duration_ms": duration_ms,
                         "tokens": tokens,
-                        "source": source,
+                        "source": "replay" if replaying else source,
+                        "auth_method": getattr(verified_identity, "method", None),
+                        "hook_decisions": list(ctx.get("hook_decisions", [])),
+                        "branch_id": ctx.get("branch_id"),
+                        "commit_id": next((r.commit_id for r in reversed(self._commit_history) if r.branch_id == ctx.get("branch_id")), None) if ctx.get("branch_id") else None,
+                        "policies_applied": list(ctx.get("policies_applied", [])),
+                        "replay_flags": {"is_replay": bool(replaying), "recorded_call": bool(self._record_calls)},
                         "error": bool(error),
                         "call": {
-                            "path_kwargs": dict(path_kwargs),
-                            "query": dict(qs) if isinstance(qs, dict) else qs,
-                            "body": body,
-                            "form": dict(form) if isinstance(form, dict) else form,
-                            "data": data,
-                            "headers": dict(headers) if isinstance(headers, dict) else headers,
+                            "path_kwargs": _safe_audit_value(dict(path_kwargs)),
+                            "query": _safe_audit_value(dict(qs) if isinstance(qs, dict) else qs),
+                            "body": _safe_audit_value(body),
+                            "form": _safe_audit_value(dict(form) if isinstance(form, dict) else form),
+                            "data": _safe_audit_value(data),
+                            "headers": _safe_audit_headers(headers, self._authenticator),
                         },
                     }
-                    otel_span.set_attribute("flask-mcp.duration_ms", duration_ms)
+                    otel_span.set_attribute("mcp.trace_id", entry["trace_id"])
+                    otel_span.set_attribute("mcp.payload_sha256", entry["payload_sha256"])
+                    if entry.get("branch_id"):
+                        otel_span.set_attribute("mcp.branch.id", entry["branch_id"])
+                    otel_span.set_attribute("mcp.duration_ms", duration_ms)
                     otel_span.set_attribute("flask-mcp.response.tokens", tokens)
                     if error:
                         otel_span.set_attribute("flask-mcp.error", True)
@@ -1551,17 +1658,64 @@ class FlaskMCP:
                     otel_span.end()
                     return out
 
+                # Authenticate before policy, authorization, rate limiting, and mutation gates.
+                if self._authenticator is not None:
+                    try:
+                        auth_payload = _json.dumps(
+                            {"method": m, "path": path, "query": qs, "body": body, "form": form, "data": data},
+                            sort_keys=True, default=str,
+                        )
+                        trusted_environ: dict[str, Any] = {"body": auth_payload}
+                        provider = self._trusted_wsgi_environ
+                        if provider is not None:
+                            supplied_environ = provider() if callable(provider) else provider
+                            if not isinstance(supplied_environ, Mapping):
+                                raise AuthenticationError("Trusted WSGI environ provider returned invalid data")
+                            certificate_keys = {
+                                "SSL_CLIENT_VERIFY", "SSL_CLIENT_S_DN",
+                                getattr(self._authenticator, "verify_key", "SSL_CLIENT_VERIFY"),
+                                getattr(self._authenticator, "subject_key", "SSL_CLIENT_S_DN"),
+                            }
+                            trusted_environ.update({
+                                key: supplied_environ[key]
+                                for key in certificate_keys if key in supplied_environ
+                            })
+                        verified_identity = self._authenticator.authenticate(headers or {}, trusted_environ)
+                        ctx["hook_decisions"].append({"hook": "authentication", "allowed": True})
+                        if not isinstance(verified_identity, AgentIdentity):
+                            raise AuthenticationError("Authenticator returned an invalid identity")
+                    except Exception:
+                        ctx["hook_decisions"].append({"hook": "authentication", "allowed": False})
+                        return finish({"error": True, "status_code": 401, "body": "Authentication failed"}, status_code=401, error=True)
+                ctx["agent_identity"] = verified_identity
+
                 policy_error = self._evaluate_policies(ctx)
                 if policy_error is not None:
+                    ctx["hook_decisions"].append({"hook": "policy", "allowed": False})
                     return finish(policy_error, status_code=403, error=True)
+
+                # Authorization hook.
+                if self._authorize is not None:
+                    try:
+                        allowed = bool(self._authorize(ctx))
+                        ctx["hook_decisions"].append({"hook": "authorization", "allowed": allowed})
+                    except Exception as e:
+                        ctx["hook_decisions"].append({"hook": "authorization", "allowed": False, "error": True})
+                        otel_span.set_attribute("flask-mcp.authorize.error", True)
+                        return finish({"error": True, "status_code": 403, "body": "Authorization failed"}, status_code=403, error=True)
+                    if not allowed:
+                        otel_span.set_attribute("flask-mcp.authorize.blocked", True)
+                        return finish({"error": True, "status_code": 403, "body": "Not authorized"}, status_code=403, error=True)
 
                 # Rate limit (simple per-process per-minute window, or custom limiter).
                 if self._rate_limiter is not None:
                     try:
                         allowed_rl = bool(self._rate_limiter(ctx))
+                        ctx["hook_decisions"].append({"hook": "rate_limit", "allowed": allowed_rl})
                     except Exception as e:
-                        otel_span.set_attribute("flask-mcp.rate_limiter.error", str(e))
-                        return finish({"error": True, "status_code": 429, "body": f"Rate limiter error: {e}"}, status_code=429, error=True)
+                        ctx["hook_decisions"].append({"hook": "rate_limit", "allowed": False, "error": True})
+                        otel_span.set_attribute("flask-mcp.rate_limiter.error", True)
+                        return finish({"error": True, "status_code": 429, "body": "Rate limiter failed"}, status_code=429, error=True)
                     if not allowed_rl:
                         otel_span.set_attribute("flask-mcp.rate_limiter.blocked", True)
                         return finish({"error": True, "status_code": 429, "body": "Rate limit exceeded"}, status_code=429, error=True)
@@ -1582,33 +1736,26 @@ class FlaskMCP:
                                 self._rate_count = 0
                             self._rate_count += 1
                             over = self._rate_count > limit
+                    ctx["hook_decisions"].append({"hook": "rate_limit", "allowed": not over})
                     if over:
                         otel_span.set_attribute("flask-mcp.rate_limiter.blocked", True)
                         return finish({"error": True, "status_code": 429, "body": "Rate limit exceeded"}, status_code=429, error=True)
-
-                # Authorization hook.
-                if self._authorize is not None:
-                    try:
-                        allowed = bool(self._authorize(ctx))
-                    except Exception as e:
-                        otel_span.set_attribute("flask-mcp.authorize.error", str(e))
-                        return finish({"error": True, "status_code": 403, "body": f"Authorization error: {e}"}, status_code=403, error=True)
-                    if not allowed:
-                        otel_span.set_attribute("flask-mcp.authorize.blocked", True)
-                        return finish({"error": True, "status_code": 403, "body": "Not authorized"}, status_code=403, error=True)
 
                 # Confirmation gate for mutating methods.
                 if m in ("POST", "PUT", "PATCH", "DELETE"):
                     if self._confirm_mutations is not None:
                         try:
                             ok = bool(self._confirm_mutations(ctx))
+                            ctx["hook_decisions"].append({"hook": "mutation_confirmation", "allowed": ok})
                         except Exception as e:
-                            otel_span.set_attribute("flask-mcp.confirm_mutations.error", str(e))
-                            return finish({"error": True, "status_code": 400, "body": f"Confirmation error: {e}"}, status_code=400, error=True)
+                            ctx["hook_decisions"].append({"hook": "mutation_confirmation", "allowed": False, "error": True})
+                            otel_span.set_attribute("flask-mcp.confirm_mutations.error", True)
+                            return finish({"error": True, "status_code": 400, "body": "Mutation confirmation failed"}, status_code=400, error=True)
                         if not ok:
                             otel_span.set_attribute("flask-mcp.confirm_mutations.blocked", True)
                             return finish({"error": True, "status_code": 400, "body": "Mutation not confirmed"}, status_code=400, error=True)
                     elif self._require_mutation_confirmation:
+                        ctx["hook_decisions"].append({"hook": "mutation_confirmation", "allowed": False})
                         otel_span.set_attribute("flask-mcp.mutation_confirmation.required", True)
                         return finish({"error": True, "status_code": 400, "body": "Mutation confirmation required"}, status_code=400, error=True)
 
@@ -1628,6 +1775,8 @@ class FlaskMCP:
                     req_kwargs["data"] = data
                 if headers is not None:
                     req_kwargs["headers"] = headers
+                if verified_identity is not None:
+                    req_kwargs["environ_overrides"] = {"flask_mcp_native.agent_identity": verified_identity}
                 lock = (
                     branch._lock
                     if branch is not None
@@ -1902,13 +2051,28 @@ class FlaskMCP:
             "paths": paths,
         }
 
-    async def replay(self, index: int = -1, *, overrides: dict[str, Any] | None = None) -> Any:
-        """Replay a recorded tool call by index."""
+    async def replay(
+        self,
+        index: int = -1,
+        *,
+        overrides: dict[str, Any] | None = None,
+        allow_mutations: bool = False,
+    ) -> Any:
+        """Replay a recorded call; mutating/unknown operations require explicit opt-in.
+
+        Credential headers are redacted in the call log. Supply fresh credentials
+        through ``overrides={"headers": ...}`` when replaying authenticated calls.
+        """
         with self._call_log_lock:
             if not self._call_log:
                 raise RuntimeError("No recorded calls; pass record_calls=True")
             entry = dict(self._call_log[index])
         call = dict(entry.get("call") or {})
+        recorded_method = str(entry.get("method") or "").upper()
+        if recorded_method not in {"GET", "HEAD", "OPTIONS"} and not allow_mutations:
+            raise PermissionError(
+                "Replay of mutating or unknown operations is disabled; pass allow_mutations=True to opt in"
+            )
         kwargs: dict[str, Any] = dict(call.get("path_kwargs") or {})
         for key in ("query", "body", "form", "data", "headers"):
             if call.get(key) is not None:
@@ -1922,9 +2086,13 @@ class FlaskMCP:
         fn = getattr(tool, "fn", getattr(tool, "func", None))
         if fn is None:
             raise RuntimeError(f"Recorded tool has no callable: {tool_name}")
-        if inspect.iscoroutinefunction(fn):
-            return await fn(**kwargs)
-        return await asyncio.to_thread(fn, **kwargs)
+        token = _REPLAY_CONTEXT.set(True)
+        try:
+            if inspect.iscoroutinefunction(fn):
+                return await fn(**kwargs)
+            return await asyncio.to_thread(fn, **kwargs)
+        finally:
+            _REPLAY_CONTEXT.reset(token)
 
     def compose(self, name: str, steps: list[dict[str, Any]], *, description: str | None = None, rollback: list[Any] | None = None):
         """Register a composite tool that runs steps with dry_run/rollback support."""
@@ -1986,6 +2154,7 @@ class FlaskMCP:
             )
         if self.app is None:
             raise RuntimeError("FlaskMCP.init_app(app) must be called before branch().")
+        branch_span = _otel_span_wrapper(_start_otel_span("mcp.branch.fork", {"mcp.branch.name": name or ""}))
 
         if name is not None:
             branch_id = str(name)
@@ -2024,6 +2193,9 @@ class FlaskMCP:
         branch._g_snapshot = dict(g_snapshot)
         branch._state_snapshot = self.state_adapter.snapshot()
         self._branches[branch.id] = branch
+        self._emit_telemetry_event("mcp.branch.fork", branch_id=branch.id, commit_id=None)
+        branch_span.set_attribute("mcp.branch.id", branch.id)
+        branch_span.end()
         return branch
 
     def _resolve_branch(self, ref: str | Branch) -> Branch:
@@ -2185,9 +2357,12 @@ class FlaskMCP:
     def commit(self, branch: str | Branch) -> None:
         """Apply a branch to trunk and record the successful commit."""
         target = self._resolve_branch(branch)
+        commit_span = _otel_span_wrapper(_start_otel_span("mcp.branch.commit", {"mcp.branch.id": target.id}))
         if target.state == "committed":
+            commit_span.end()
             return
         if target.state == "closed":
+            commit_span.end()
             raise RuntimeError(f"Branch {target.id!r} is closed")
         with target._lock:
             diff = self._compute_diff(target)
@@ -2204,13 +2379,16 @@ class FlaskMCP:
             try:
                 allowed = bool(self._commit_authorize(ctx, diff))
             except CommitDeniedError:
+                commit_span.end()
                 raise
             except Exception as exc:
+                commit_span.end()
                 raise CommitDeniedError(
                     f"commit_authorize failed: {exc}"
                 ) from exc
 
             if not allowed:
+                commit_span.end()
                 raise CommitDeniedError(
                     f"Commit denied for branch {target.id!r}"
                 )
@@ -2250,14 +2428,17 @@ class FlaskMCP:
                     try:
                         self.state_adapter.restore(saved_adapter_state)
                     except Exception as rollback_exc:
+                        commit_span.end()
                         raise CommitDeniedError(
                             f"Commit failed: {exc}; adapter rollback failed: "
                             f"{rollback_exc}"
                         ) from exc
 
                     if isinstance(exc, CommitDeniedError):
+                        commit_span.end()
                         raise
 
+                    commit_span.end()
                     raise CommitDeniedError(
                         f"Commit failed: {exc}"
                     ) from exc
@@ -2280,6 +2461,8 @@ class FlaskMCP:
                 with self._commit_lock:
                     self._commit_history.append(record)
 
+                    commit_span.set_attribute("mcp.commit.id", commit_id)
+                    commit_span.set_attribute("mcp.branch.reversible", bool(diff.reversible))
                     self._commit_snapshots[commit_id] = {
                         # State before commit
                         "before_cookies": saved_trunk_cookies,
@@ -2299,6 +2482,15 @@ class FlaskMCP:
                     }
 
                 target.state = "committed"
+        self._emit_telemetry_event(
+            "mcp.branch.commit",
+            branch_id=target.id,
+            commit_id=commit_id,
+            hook_decisions=[{"hook": "commit_authorize", "allowed": True}] if self._commit_authorize is not None else [],
+            policies_applied=[],
+            replay_flags={"is_replay": False},
+        )
+        commit_span.end()
 
 
     def undo_commit(self, commit_id: str | None = None) -> dict[str, Any]:

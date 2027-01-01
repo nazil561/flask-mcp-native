@@ -196,6 +196,7 @@ def test_state_adapter_snapshot_restore_and_apply():
     committed = mcp.branch("sim-7")
     mcp.commit(committed.id)
     assert adapter.applies == 1
+    # Two branch snapshots plus one pre-commit rollback snapshot.
    # Two branch snapshots + one pre-commit snapshot for undo support.
     assert adapter.snapshots == 3
 

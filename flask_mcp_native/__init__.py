@@ -1,3 +1,4 @@
+from .auth import (AgentAuthenticator, AgentIdentity, APIKeyAuthenticator, AuthenticationError, HMACAuthenticator, JWTAuthenticator, WSGIMTLSAuthenticator)
 from .extension import (
     Branch,
     BranchDiff,
@@ -13,6 +14,13 @@ from .extension import (
 
 __version__ = "0.2.5"
 __all__ = [
+    "AgentAuthenticator",
+    "AgentIdentity",
+    "APIKeyAuthenticator",
+    "AuthenticationError",
+    "HMACAuthenticator",
+    "JWTAuthenticator",
+    "WSGIMTLSAuthenticator",
     "Branch",
     "BranchDiff",
     "CommitDeniedError",
