@@ -4,6 +4,10 @@ All notable changes to this project are documented in this file.
 
 ## Unreleased
 
+### Changed
+- Route discovery now matches whole, case-sensitive Flask endpoints and URL templates. Review include and exclude patterns that relied on partial matches or dot/underscore substitution. Blueprint static routes and non-dispatchable rules are skipped.
+- Route tools use Werkzeug converters and reject parameter values that select another view. The manifest mirrors MCP input schemas and includes successful response schemas for supported annotations. See the [support matrix and migration notes](docs/schema-discovery.md).
+
 ## 0.2.6 - 2026-12-31
 
 ### Added

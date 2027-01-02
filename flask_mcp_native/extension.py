@@ -3,21 +3,25 @@ from __future__ import annotations
 import asyncio
 import copy
 import fnmatch
-import importlib
 import inspect
 import json as _json
+import keyword
 import re
 import sys
 import threading
 import time
 import uuid
 import warnings
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Any, Callable, Protocol, Type, runtime_checkable
-from urllib.parse import quote
+from typing import Annotated, Any, ClassVar, Literal, Protocol, get_args, runtime_checkable
+from urllib.parse import unquote, urlsplit
 
 from flask import Flask
+from jsonschema import Draft202012Validator
+from pydantic import BaseModel, Field, TypeAdapter, WithJsonSchema
+from werkzeug.exceptions import HTTPException
 
 from .budget import get_token_counter, truncate_to_token_budget
 from .policies import DataPolicy, apply_data_policy, compile_data_policies
@@ -97,363 +101,259 @@ def _otel_span_wrapper(span):
         return _DUMMY_SPAN
     return _Span(span)
 
-# Optional ecosystem imports – kept lazy so the library works without them
-_PYDANTIC_AVAILABLE = False
-try:
-    import pydantic  # noqa: F401
-    from pydantic import BaseModel
-    _PYDANTIC_AVAILABLE = True
-except Exception:
-    pass
+# The MCP SDK builds its input schema from the registered signature. Keep
+# provider metadata and that signature together so the manifest cannot drift.
+_JSON_BODY = TypeAdapter(Any)
 
-_MARSHMALLOW_AVAILABLE = False
 try:
-    import marshmallow  # noqa: F401
-    from marshmallow import Schema, fields  # noqa: F401
-    _MARSHMALLOW_AVAILABLE = True
-except Exception:
-    pass
+    from marshmallow import Schema, fields
+except ImportError:
+    Schema = None  # type: ignore[assignment,misc]
 
-_SMORREST_AVAILABLE = False
-try:
-    from flask_smorest import BP  # noqa: F401
-    _SMORREST_AVAILABLE = True
-except Exception:
-    pass
 
-_RESTX_AVAILABLE = False
-try:
-    from flask_restx import Api, fields as restx_fields  # noqa: F401
-    _RESTX_AVAILABLE = True
-except Exception:
-    pass
+def _safe_annotation(annotation: Any, view: Any) -> Any:
+    """Resolve simple deferred names without evaluating annotation expressions."""
+    if isinstance(annotation, str):
+        simple = {
+            "int": int,
+            "float": float,
+            "str": str,
+            "bool": bool,
+            "dict": dict,
+            "list": list,
+            "bytes": bytes,
+        }
+        annotation = simple.get(
+            annotation, getattr(view, "__globals__", {}).get(annotation)
+        )
+        if not isinstance(annotation, type):
+            return Any
+    if annotation is inspect.Parameter.empty:
+        return Any
+    try:
+        TypeAdapter(annotation).json_schema()
+    except Exception:  # noqa: BLE001 - third-party schema hooks can raise arbitrary errors
+        return Any
+    return annotation
+
+
+def _response_schema(view: Any) -> dict[str, Any] | None:
+    """Describe an annotated successful response, independently of HTTP errors."""
+    try:
+        annotation = _safe_annotation(inspect.signature(view).return_annotation, view)
+        if annotation is not Any:
+            return TypeAdapter(annotation).json_schema(mode="serialization")
+    except Exception:  # noqa: BLE001 - output metadata is optional
+        return None
+    return None
+
+
+def _body_annotation(view: Any) -> Any:
+    for p in inspect.signature(view).parameters.values():
+        if p.name in {"body", "payload"}:
+            return p.annotation
+    return inspect.Parameter.empty
 
 
 class SchemaProvider:
-    """Base class for schema providers that can infer JSON Schema from various ecosystems."""
+    """Infer the JSON body schema for a Flask view."""
 
-    name: str = "schema-provider"
+    name = "schema-provider"
 
     def detect(self, view: Any) -> bool:
-        """Return True if this provider can handle the given view function."""
         raise NotImplementedError
 
     def schema(self, view: Any, arg_names: list[str]) -> dict[str, Any] | None:
-        """Attempt to infer a JSON Schema dict from the view function.
-        Returns None if detection fails."""
         raise NotImplementedError
 
 
 class PydanticSchemaProvider(SchemaProvider):
-    """Infers JSON Schema from Pydantic BaseModel annotations."""
-
     name = "pydantic"
 
     def detect(self, view: Any) -> bool:
-        if not _PYDANTIC_AVAILABLE:
-            return False
-        try:
-            sig = inspect.signature(view)
-        except Exception:
-            return False
-        for p in sig.parameters.values():
-            ann = p.annotation
-            if ann is not inspect._empty:
-                # Check for BaseModel directly or via typing hint
-                if isinstance(ann, type) and issubclass(ann, BaseModel):
-                    return True
-                # Check typing annotations
-                origin = getattr(ann, "__origin__", None)
-                if origin is not None and hasattr(origin, "__args__"):
-                    for arg in getattr(ann, "__args__", ()):
-                        if isinstance(arg, type) and issubclass(arg, BaseModel):
-                            return True
-        return False
-
-    def schema(self, view: Any, arg_names: list[str]) -> dict[str, Any] | None:
-        if not _PYDANTIC_AVAILABLE:
-            return None
-        try:
-            sig = inspect.signature(view)
-        except Exception:
-            return None
-        # Find the body parameter (typically named "body" or "payload")
-        body_param_name = None
-        for p in sig.parameters.values():
-            if p.name in ("body", "payload"):
-                body_param_name = p.name
-                break
-        if body_param_name is None:
-            return None
-        body_param = sig.parameters.get(body_param_name)
-        if body_param is None or body_param.annotation is inspect._empty:
-            return None
-        ann = body_param.annotation
-        # Resolve to actual BaseModel class
-        model_class: Type[BaseModel] | None = None
-        if isinstance(ann, type) and issubclass(ann, BaseModel):
-            model_class = ann
-        else:
-            origin = getattr(ann, "__origin__", None)
-            if origin is not None:
-                for arg in getattr(ann, "__args__", ()):
-                    if isinstance(arg, type) and issubclass(arg, BaseModel):
-                        model_class = arg
-                        break
-        if model_class is None:
-            return None
-        # Build schema from the model
-        schema: dict[str, Any] = {"type": "object", "properties": {}}
-        required: list[str] = []
-        for field_name, field in model_class.model_fields.items():
-            schema["properties"][field_name] = {
-                "type": field.annotation.__name__ if hasattr(field.annotation, "__name__") else str(field.annotation),
-            }
-            if field.is_required():
-                required.append(field_name)
-        if required:
-            schema["required"] = required
-        return schema
-
-
-def _marshmallow_schema_from(model_class: Any) -> dict[str, Any]:
-    """Build a small JSON Schema object from a Marshmallow Schema class."""
-    schema: dict[str, Any] = {"type": "object", "properties": {}}
-    required: list[str] = []
-    for field_name, field_desc in getattr(model_class, "declared_fields", {}).items():
-        json_type = "string"
-        if _MARSHMALLOW_AVAILABLE:
-            if isinstance(field_desc, fields.Integer):
-                json_type = "integer"
-            elif isinstance(field_desc, fields.Float):
-                json_type = "number"
-            elif isinstance(field_desc, fields.Boolean):
-                json_type = "boolean"
-            elif isinstance(field_desc, (fields.List, fields.Tuple)):
-                json_type = "array"
-            elif isinstance(field_desc, fields.Dict):
-                json_type = "object"
-        schema["properties"][field_name] = {
-            "type": json_type,
-            "field": type(field_desc).__name__,
-        }
-        if getattr(field_desc, "required", False):
-            required.append(field_name)
-    if required:
-        schema["required"] = required
-    return schema
-
-
-class MarshmallowSchemaProvider(SchemaProvider):
-    """Infers JSON Schema from Marshmallow Schema annotations."""
-
-    name = "marshmallow"
-
-    def detect(self, view: Any) -> bool:
-        if not _MARSHMALLOW_AVAILABLE:
-            return False
-        try:
-            sig = inspect.signature(view)
-        except Exception:
-            return False
-        for p in sig.parameters.values():
-            ann = p.annotation
-            if ann is not inspect._empty:
-                # Check for Schema class directly
-                if isinstance(ann, type) and issubclass(ann, Schema):
-                    return True
-                # Check for marshmallow fields
-                origin = getattr(ann, "__origin__", None)
-                if origin is not None:
-                    for arg in getattr(ann, "__args__", ()):
-                        if isinstance(arg, type) and issubclass(arg, fields.Field):
-                            return True
-        return False
-
-    def schema(self, view: Any, arg_names: list[str]) -> dict[str, Any] | None:
-        if not _MARSHMALLOW_AVAILABLE:
-            return None
-        try:
-            sig = inspect.signature(view)
-        except Exception:
-            return None
-        body_param_name = None
-        for p in sig.parameters.values():
-            if p.name in ("body", "payload"):
-                body_param_name = p.name
-                break
-        if body_param_name is None:
-            return None
-        body_param = sig.parameters.get(body_param_name)
-        if body_param is None or body_param.annotation is inspect._empty:
-            return None
-        ann = body_param.annotation
-        model_class: type | None = None
-        if isinstance(ann, type) and issubclass(ann, Schema):
-            model_class = ann
-        else:
-            origin = getattr(ann, "__origin__", None)
-            if origin is not None:
-                for arg in getattr(ann, "__args__", ()):
-                    if isinstance(arg, type) and issubclass(arg, Schema):
-                        model_class = arg
-                        break
-        if model_class is None:
-            return None
-        return _marshmallow_schema_from(model_class)
-
-
-class SmorestSchemaProvider(MarshmallowSchemaProvider):
-    """Infers JSON Schema from flask-smorest view schema attributes."""
-
-    name = "smorest"
-
-    def detect(self, view: Any) -> bool:
-        if getattr(view, "__schema__", None) is not None or getattr(view, "schema", None) is not None:
-            return True
-        return bool(_SMORREST_AVAILABLE and super().detect(view))
-
-    def schema(self, view: Any, arg_names: list[str]) -> dict[str, Any] | None:
-        candidate = getattr(view, "__schema__", None) or getattr(view, "schema", None)
-        if candidate is None:
-            return super().schema(view, arg_names)
-        if isinstance(candidate, dict):
-            return candidate
-        if _MARSHMALLOW_AVAILABLE and isinstance(candidate, type) and issubclass(candidate, Schema):
-            return _marshmallow_schema_from(candidate)
-        if hasattr(candidate, "declared_fields"):
-            return _marshmallow_schema_from(candidate)
-        return None
-
-
-class RestxSchemaProvider(SchemaProvider):
-    """Infers JSON Schema from flask-restx `__apidoc__['expect']` metadata."""
-
-    name = "restx"
-
-    def detect(self, view: Any) -> bool:
-        apidoc = getattr(view, "__apidoc__", None)
-        return bool(isinstance(apidoc, dict) and apidoc.get("expect"))
-
-    def schema(self, view: Any, arg_names: list[str]) -> dict[str, Any] | None:
-        apidoc = getattr(view, "__apidoc__", None)
-        expected = apidoc.get("expect") if isinstance(apidoc, dict) else None
-        if not expected:
-            return None
-        item = expected[0] if isinstance(expected, (list, tuple)) else expected
-        if isinstance(item, dict):
-            return _json_safe(item)
-        for attr in ("schema", "model", "__schema__"):
-            candidate = getattr(item, attr, None)
-            if isinstance(candidate, dict):
-                return _json_safe(candidate)
-            if hasattr(candidate, "declared_fields"):
-                return _marshmallow_schema_from(candidate)
-        return None
-
-
-class DocstringSchemaProvider(SchemaProvider):
-    """Infers JSON Schema from docstring hints like :schema:, :param:, :returns:"""
-
-    name = "docstring"
-
-    def detect(self, view: Any) -> bool:
-        try:
-            doc = inspect.getdoc(view)
-        except Exception:
-            return False
-        if not doc:
-            return False
-        # Look for schema-related keywords
-        lower = doc.lower()
+        ann = _safe_annotation(_body_annotation(view), view)
         return any(
-            kw in lower
-            for kw in (":schema:", ":param:", ":returns:", "type:", "schema")
+            isinstance(t, type) and issubclass(t, BaseModel)
+            for t in (ann, *get_args(ann))
         )
 
     def schema(self, view: Any, arg_names: list[str]) -> dict[str, Any] | None:
-        try:
-            doc = inspect.getdoc(view)
-        except Exception:
-            return None
-        if not doc:
-            return None
-        # Very naive extraction – just return None for now;
-        # real implementation would parse :param, :returns, etc.
+        return TypeAdapter(_safe_annotation(_body_annotation(view), view)).json_schema()
+
+
+def _marshmallow_field(field: Any) -> dict[str, Any]:
+    if isinstance(field, fields.List):
+        result = {"type": "array", "items": _marshmallow_field(field.inner)}
+    elif isinstance(field, fields.Nested):
+        result = _marshmallow_schema_from(field.schema)
+    elif isinstance(field, fields.Integer):
+        result = {"type": "integer"}
+    elif isinstance(field, fields.Boolean):
+        result = {"type": "boolean"}
+    elif isinstance(field, fields.Number):
+        result = {"type": "number"}
+    elif isinstance(field, fields.Dict):
+        result = {"type": "object"}
+    elif isinstance(field, fields.String):
+        result = {"type": "string"}
+    else:
+        result = {}
+    return {"anyOf": [result, {"type": "null"}]} if field.allow_none else result
+
+
+def _marshmallow_schema_from(candidate: Any) -> dict[str, Any] | None:
+    if Schema is None:
         return None
+    if isinstance(candidate, type) and issubclass(candidate, Schema):
+        candidate = candidate()
+    if not isinstance(candidate, Schema):
+        return None
+    props, required = {}, []
+    for name, field in candidate.load_fields.items():
+        key = field.data_key or name
+        props[key] = _marshmallow_field(field)
+        if field.required:
+            required.append(key)
+    schema = {"type": "object", "properties": props}
+    if required:
+        schema["required"] = required
+    return {"type": "array", "items": schema} if candidate.many else schema
+
+
+class MarshmallowSchemaProvider(SchemaProvider):
+    name = "marshmallow"
+
+    def detect(self, view: Any) -> bool:
+        ann = _body_annotation(view)
+        return Schema is not None and isinstance(ann, type) and issubclass(ann, Schema)
+
+    def schema(self, view: Any, arg_names: list[str]) -> dict[str, Any] | None:
+        return _marshmallow_schema_from(_body_annotation(view))
+
+
+class SmorestSchemaProvider(SchemaProvider):
+    name = "smorest"
+
+    def _candidate(self, view: Any) -> Any:
+        for param in (
+            getattr(view, "_apidoc", {}).get("arguments", {}).get("parameters", [])
+        ):
+            if param.get("in") == "json":
+                return param.get("schema")
+        return getattr(view, "__schema__", None) or getattr(view, "schema", None)
+
+    def detect(self, view: Any) -> bool:
+        return self._candidate(view) is not None
+
+    def schema(self, view: Any, arg_names: list[str]) -> dict[str, Any] | None:
+        candidate = self._candidate(view)
+        return (
+            candidate
+            if isinstance(candidate, dict)
+            else _marshmallow_schema_from(candidate)
+        )
+
+
+class RestxSchemaProvider(SchemaProvider):
+    name = "restx"
+
+    def detect(self, view: Any) -> bool:
+        return bool(getattr(view, "__apidoc__", {}).get("expect"))
+
+    def schema(self, view: Any, arg_names: list[str]) -> dict[str, Any] | None:
+        expected = view.__apidoc__["expect"]
+        item = expected[0] if isinstance(expected, (list, tuple)) else expected
+        for attr in ("__schema__", "schema", "model"):
+            candidate = getattr(item, attr, None)
+            if isinstance(candidate, dict):
+                return candidate
+        return item if isinstance(item, dict) else None
+
+
+class DocstringSchemaProvider(SchemaProvider):
+    """Read simple reStructuredText parameter types without executing expressions."""
+
+    name = "docstring"
+    _types: ClassVar[dict[str, type]] = {
+        "int": int,
+        "str": str,
+        "bool": bool,
+        "float": float,
+        "dict": dict,
+        "list": list,
+    }
+
+    def hints(self, view: Any) -> dict[str, type]:
+        doc = inspect.getdoc(view) or ""
+        pairs = re.findall(r"(?m)^[ \t]*:type\s+(\w+):[ \t]*(\w+)[ \t]*$", doc)
+        return {k: self._types[v] for k, v in pairs if v in self._types}
+
+    def detect(self, view: Any) -> bool:
+        return bool(self.hints(view))
+
+    def schema(self, view: Any, arg_names: list[str]) -> dict[str, Any] | None:
+        hints = self.hints(view)
+        ann = hints.get("body", hints.get("payload"))
+        return TypeAdapter(ann).json_schema() if ann else None
 
 
 class TypeHintSchemaProvider(SchemaProvider):
-    """Infers JSON Schema from Python type hints (existing behavior)."""
-
     name = "type-hint"
 
     def detect(self, view: Any) -> bool:
-        try:
-            sig = inspect.signature(view)
-        except Exception:
-            return False
-        # Check if any parameter has a non-trivial annotation
-        for p in sig.parameters.values():
-            if p.annotation is not inspect._empty and p.annotation is not Any:
-                return True
-        return False
+        return _body_annotation(view) is not inspect.Parameter.empty
 
     def schema(self, view: Any, arg_names: list[str]) -> dict[str, Any] | None:
-        # Reuse existing inference logic from _view_param_schema
-        from .extension import _view_param_schema  # type: ignore
-        query_params, body_param = _view_param_schema(view, arg_names)
-        schema: dict[str, Any] = {"type": "object", "properties": {}}
-        # Add query params
-        type_map = {
-            "int": "integer",
-            "float": "number",
-            "bool": "boolean",
-            "str": "string",
-            "bytes": "string",
-            "list": "array",
-            "dict": "object",
-        }
-        for p in query_params:
-            ann = p.annotation
-            if ann is inspect._empty:
-                ann = Any
-            ann_name = getattr(ann, "__name__", str(ann)).replace("typing.", "").lower()
-            schema["properties"][p.name] = {"type": type_map.get(ann_name, ann_name)}
-        # Add body param if present
-        if body_param is not None:
-            body_annotation = _normalize_annotation(body_param.annotation)
-            ann_name = getattr(body_annotation, "__name__", str(body_annotation)).replace("typing.", "").lower()
-            schema["properties"]["body"] = {"type": type_map.get(ann_name, ann_name) if ann_name != "any" else "object"}
-        if schema["properties"]:
-            return schema
-        return None
+        ann = _safe_annotation(_body_annotation(view), view)
+        return TypeAdapter(ann).json_schema() if ann is not Any else None
 
 
-def _auto_detect_provider(view: Any, arg_names: list[str]) -> SchemaProvider | None:
-    """Auto-detect the best schema provider for a view function.
-
-    Tries providers in order of specificity/preference:
-    1. Pydantic (most structured)
-    2. Marshmallow
-    3. Docstring hints
-    4. Type hints (fallback)
-    """
-    providers: list[SchemaProvider] = [
+def _provider_body(
+    view: Any, args: list[str], requested: str
+) -> tuple[str, dict[str, Any] | None]:
+    """Accept only self-contained JSON metadata. Never resolve external references."""
+    for provider in (
         PydanticSchemaProvider(),
         MarshmallowSchemaProvider(),
         SmorestSchemaProvider(),
         RestxSchemaProvider(),
-        DocstringSchemaProvider(),
-        TypeHintSchemaProvider(),
-    ]
-    for provider in providers:
-        if provider.detect(view):
-            # Verify the provider can actually generate a schema
-            result = provider.schema(view, arg_names)
-            if result is not None:
-                return provider
-    return None
+    ):
+        if requested not in ("auto", provider.name):
+            continue
+        try:
+            if not provider.detect(view):
+                continue
+            schema = provider.schema(view, args)
+            if not isinstance(schema, dict) or not schema:
+                continue
+            if provider.name == "pydantic":
+                # The SDK generates and scopes the model's $defs from its annotation.
+                return provider.name, None
+            schema = _json.loads(_json.dumps(schema, allow_nan=False))
+            if schema.get("type", "object") not in ("object", "array"):
+                continue
+            if "properties" not in schema and "items" not in schema:
+                continue
+            if _has_schema_reference(schema):
+                continue
+            Draft202012Validator.check_schema(schema)
+            return provider.name, schema
+        except Exception:  # noqa: BLE001, S112 - do not log provider data
+            # Optional metadata must not prevent registration of unrelated views.
+            continue
+    return "type-hint", None
+
+
+def _has_schema_reference(value: Any) -> bool:
+    if isinstance(value, dict):
+        return any(
+            k in {"$ref", "$dynamicRef", "$recursiveRef"} or _has_schema_reference(v)
+            for k, v in value.items()
+        )
+    if isinstance(value, list):
+        return any(_has_schema_reference(v) for v in value)
+    return False
+
 
 # MCP SDK compatibility:
 # - mcp 1.x: FastMCP in mcp.server.fastmcp
@@ -472,29 +372,42 @@ _CONVERTER_TYPES = {
     "IntegerConverter": int,
     "FloatConverter": float,
     "StringConverter": str,
-    "AnyConverter": str,
     "PathConverter": str,
     "UnicodeConverter": str,
-    "UUIDConverter": str,
 }
 
 
-def _build_path(rule_str: str, kwargs: dict[str, Any]) -> str:
-    def repl(m: re.Match[str]) -> str:
-        token = m.group(1)
-        name = token.split(":")[-1]
-        if name not in kwargs:
-            raise ValueError(f"Missing path parameter: {name}")
-        return quote(str(kwargs[name]), safe="/")
+def _build_path(app: Flask, rule: Any, method: str, kwargs: dict[str, Any]) -> str:
+    """Use the registered converter and ensure the resulting URL selects this rule."""
+    missing = rule.arguments - (rule.defaults or {}).keys() - kwargs.keys()
+    if missing:
+        raise ValueError(f"Missing path parameter: {min(missing)}")
+    try:
+        built = rule.build(kwargs, append_unknown=False)
+        if built is None:
+            raise ValueError
+        _, path = built
+        matched, _ = app.url_map.bind("localhost").match(
+            unquote(urlsplit(path).path), method=method, return_rule=True
+        )
+    except (HTTPException, ValueError, TypeError, OverflowError):
+        raise ValueError("Invalid route parameters") from None
+    if matched is not rule:
+        raise ValueError("Parameters select a different Flask route")
+    return path
 
-    return re.sub(r"<([^>]+)>", repl, rule_str)
 
-
-def _arg_type(rule: Any, name: str) -> type:
+def _arg_type(rule: Any, name: str) -> Any:
     conv = getattr(rule, "_converters", {}).get(name)
-    if conv is None:
-        return str
-    return _CONVERTER_TYPES.get(type(conv).__name__, str)
+    kind = type(conv).__name__
+    if kind == "AnyConverter" and conv.items:
+        return Literal[tuple(sorted(conv.items))]
+    if kind == "UUIDConverter":
+        return uuid.UUID
+    base = _CONVERTER_TYPES.get(kind, str)
+    if base in (int, float) and (conv.min is not None or conv.max is not None):
+        return Annotated[base, Field(ge=conv.min, le=conv.max)]
+    return base
 
 
 def _sanitize_name(*parts: str) -> str:
@@ -519,6 +432,10 @@ def _annotation_name(annotation: Any) -> str:
         return "any"
     if isinstance(annotation, str):
         return annotation
+    if annotation is uuid.UUID:
+        return "str"
+    if getattr(annotation, "__metadata__", None):
+        return _annotation_name(get_args(annotation)[0])
     if annotation is Any:
         return "any"
     name = getattr(annotation, "__name__", None)
@@ -533,8 +450,18 @@ def _normalize_annotation(annotation: Any) -> Any:
     return annotation
 
 
-def _view_param_schema(view: Any, arg_names: list[str]) -> tuple[list[inspect.Parameter], inspect.Parameter | None]:
-    reserved = set(arg_names) | {"query", "body", "form", "data", "headers", "return"}
+def _view_param_schema(
+    view: Any, arg_names: list[str]
+) -> tuple[list[inspect.Parameter], inspect.Parameter | None]:
+    reserved = set(arg_names) | {
+        "query",
+        "body",
+        "payload",
+        "form",
+        "data",
+        "headers",
+        "return",
+    }
     try:
         sig = inspect.signature(view)
     except Exception:
@@ -544,10 +471,17 @@ def _view_param_schema(view: Any, arg_names: list[str]) -> tuple[list[inspect.Pa
     body_param: inspect.Parameter | None = None
     for p in sig.parameters.values():
         if p.name in reserved:
-            if p.name in {"body", "payload"} and body_param is None:
+            if (
+                p.name not in arg_names
+                and p.name in {"body", "payload"}
+                and body_param is None
+            ):
                 body_param = p
             continue
-        if p.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD):
+        if p.name.startswith("_") or p.kind in (
+            inspect.Parameter.VAR_POSITIONAL,
+            inspect.Parameter.VAR_KEYWORD,
+        ):
             continue
         query_params.append(
             inspect.Parameter(
@@ -1322,56 +1256,29 @@ class FlaskMCP:
 
     def _route_allowed(self, rule: Any) -> bool:
         endpoint = rule.endpoint
-        rule_str = rule.rule
-        if endpoint == "static":
+        if (
+            endpoint == "static"
+            or endpoint.endswith(".static")
+            or rule.build_only
+            or rule.alias
+            or rule.redirect_to is not None
+            or rule.websocket
+        ):
+            return False
+        if any(name.startswith("_") for name in rule.arguments):
+            # FastMCP rejects private parameters during registration.
             return False
 
-        # Glob pattern matching for include/exclude
-        # Supports patterns like: users.*, orders.get, admin.*, *
-        # Also handles underscore-separated names (users_list, orders_get) via fallback
-        def _matches_any(patterns: list[str] | None, value: str) -> bool:
-            if patterns is None:
-                return False
-            for pat in patterns:
-                # Try fnmatch first (supports users.*, orders.get, glob patterns)
-                if fnmatch.fnmatch(value, pat):
-                    return True
-                # Check if bare pattern (without *) is a substring
-                bare = pat.replace('*', '')
-                if bare and bare in value:
-                    return True
-                # Also check with . swapped to _ and vice versa
-                pat_swapped = pat.replace('.', '_').replace('*', '')
-                pat_swapped_back = pat.replace('_', '.').replace('*', '')
-                if pat_swapped and pat_swapped in value:
-                    return True
-                if pat_swapped_back and pat_swapped_back in value:
-                    return True
-                # Prefix/suffix matching with . _ interchange
-                star_idx = pat.find('*')
-                if star_idx >= 0:
-                    prefix = pat[:star_idx]
-                    suffix = pat[star_idx + 1:]
-                    # Try direct prefix/suffix
-                    if prefix and value.startswith(prefix):
-                        return True
-                    if suffix and value.endswith(suffix):
-                        return True
-                    # Try with .<->_ swap
-                    pref2 = prefix.replace('.', '_').replace('_', '.')
-                    suff2 = suffix.replace('.', '_').replace('_', '.')
-                    if pref2 and value.startswith(pref2):
-                        return True
-                    if suff2 and value.endswith(suff2):
-                        return True
-            return False
+        def matches(pattern: str) -> bool:
+            # Match Flask's registered names, before MCP tool name sanitization.
+            return fnmatch.fnmatchcase(endpoint, pattern) or fnmatch.fnmatchcase(
+                rule.rule, pattern
+            )
 
-        if self._exclude and (_matches_any(self._exclude, endpoint) or _matches_any(self._exclude, rule_str)):
+        if any(matches(p) for p in self._exclude):
             return False
         if self._include is not None:
-            if _matches_any(self._include, endpoint) or _matches_any(self._include, rule_str):
-                return True
-            return False
+            return any(matches(p) for p in self._include)
         return bool(self._expose_all)
 
     def _discover_routes(self) -> None:
@@ -1404,7 +1311,7 @@ class FlaskMCP:
         assert self.app is not None
         app = self.app
         rule_str: str = rule.rule
-        arg_names = list(rule.arguments)
+        arg_names = sorted(rule.arguments - (rule.defaults or {}).keys())
         needs_body = method in ("POST", "PUT", "PATCH", "DELETE")
 
         key = (rule.endpoint, method.upper(), rule_str)
@@ -1447,122 +1354,84 @@ class FlaskMCP:
             for a in arg_names
         ]
 
-        view_query_params, view_body_param = _view_param_schema(view, arg_names)
-        for p in view_query_params:
-            params.append(p)
-
-        params.append(
-            inspect.Parameter(
-                "query",
-                inspect.Parameter.POSITIONAL_OR_KEYWORD,
-                annotation=dict,
-                default=None,
-            )
+        view_query_params, view_body_param = _view_param_schema(
+            view, list(rule.arguments)
         )
+        provider_used, provider_body = ("type-hint", None)
+        if needs_body:
+            provider_used, provider_body = _provider_body(
+                view, arg_names, self._schema_provider
+            )
+            # Flask-Smorest injects the decoded JSON as a positional argument.
+            if (
+                provider_used == "smorest"
+                and view_body_param is None
+                and getattr(view, "_apidoc", None)
+            ):
+                view_query_params = view_query_params[1:]
+        hints = {}
+        if provider_used == "type-hint" and self._schema_provider in (
+            "auto",
+            "docstring",
+        ):
+            hints = DocstringSchemaProvider().hints(view)
+            if hints:
+                provider_used = "docstring"
+
+        for p in view_query_params:
+            ann = _safe_annotation(p.annotation, view)
+            if ann is Any:
+                ann = hints.get(p.name, Any)
+            params.append(
+                p.replace(kind=inspect.Parameter.KEYWORD_ONLY, annotation=ann)
+            )
+
+        # Path variables take precedence over optional transport parameters.
+        def add_optional(name: str, annotation: Any) -> None:
+            if name not in arg_names:
+                params.append(
+                    inspect.Parameter(
+                        name,
+                        inspect.Parameter.KEYWORD_ONLY,
+                        annotation=annotation,
+                        default=None,
+                    )
+                )
+
+        add_optional("query", dict)
+        body_fields: set[str] = set()
         if needs_body:
             body_annotation = Any
             if view_body_param is not None:
-                body_annotation = _normalize_annotation(view_body_param.annotation)
-            params.append(
-                inspect.Parameter(
+                body_annotation = _safe_annotation(view_body_param.annotation, view)
+                if body_annotation is Any:
+                    body_annotation = hints.get(view_body_param.name, Any)
+            if provider_body is not None and "body" not in arg_names:
+                body_annotation = Annotated[Any, WithJsonSchema(provider_body)]
+                # Preserve existing top-level provider fields as callable shortcuts.
+                reserved = {p.name for p in params} | {
                     "body",
-                    inspect.Parameter.POSITIONAL_OR_KEYWORD,
-                    annotation=body_annotation,
-                    default=None,
-                )
-            )
-            params.append(
-                inspect.Parameter(
                     "form",
-                    inspect.Parameter.POSITIONAL_OR_KEYWORD,
-                    annotation=dict,
-                    default=None,
-                )
-            )
-            params.append(
-                inspect.Parameter(
                     "data",
-                    inspect.Parameter.POSITIONAL_OR_KEYWORD,
-                    annotation=Any,
-                    default=None,
-                )
-            )
-        params.append(
-            inspect.Parameter(
-                "headers",
-                inspect.Parameter.POSITIONAL_OR_KEYWORD,
-                annotation=dict,
-                default=None,
-            )
-        )
-
-        # Infer JSON Schema via pluggable schema provider
-        input_schema: dict[str, Any] | None = None
-        provider_used: str = "type-hint"
-
-        if self._schema_provider == "auto":
-            # Try providers in preference order (deterministic).
-            for pname, pcls in (
-                ("pydantic", PydanticSchemaProvider),
-                ("marshmallow", MarshmallowSchemaProvider),
-                ("smorest", SmorestSchemaProvider),
-                ("restx", RestxSchemaProvider),
-                ("docstring", DocstringSchemaProvider),
-                ("type-hint", TypeHintSchemaProvider),
-            ):
-                provider = pcls()
-                try:
-                    if provider.detect(view):
-                        result = provider.schema(view, arg_names)
-                        if result is not None:
-                            input_schema = result
-                            provider_used = pname
-                            break
-                except Exception:
-                    continue
-            # Fallback: infer from type hints / query+body params
-            if input_schema is None:
-                query_params, body_param = _view_param_schema(view, arg_names)
-                schema: dict[str, Any] = {"type": "object", "properties": {}}
-                for p in query_params:
-                    ann = p.annotation if p.annotation is not inspect._empty else Any
-                    ann_name = getattr(ann, "__name__", str(ann)).replace("typing.", "")
-                    schema["properties"][p.name] = {"type": ann_name}
-                if body_param is not None:
-                    body_annotation = _normalize_annotation(body_param.annotation)
-                    ann_name = getattr(body_annotation, "__name__", str(body_annotation)).replace("typing.", "")
-                    schema["properties"]["body"] = {"type": ann_name if ann_name != "any" else "object"}
-                if schema["properties"]:
-                    input_schema = schema
-                    provider_used = "type-hint"
-
-        elif self._schema_provider in ("pydantic", "marshmallow", "smorest", "restx", "docstring", "type-hint"):
-            class_map = {
-                "pydantic": PydanticSchemaProvider,
-                "marshmallow": MarshmallowSchemaProvider,
-                "smorest": SmorestSchemaProvider,
-                "restx": RestxSchemaProvider,
-                "docstring": DocstringSchemaProvider,
-                "type-hint": TypeHintSchemaProvider,
-            }
-            target_cls = class_map.get(self._schema_provider)
-            if target_cls is not None:
-                provider = target_cls()
-                try:
-                    if provider.detect(view):
-                        input_schema = provider.schema(view, arg_names)
-                        provider_used = self._schema_provider
-                except Exception:
-                    input_schema = None
-
-        # Merge schemas if we have existing parameters
-        if input_schema is not None and "properties" in input_schema:
-            existing_props = {p.name: _annotation_name(p.annotation) for p in params if hasattr(p, "name")}
-            merged = dict(input_schema)
-            for k, v in existing_props.items():
-                if k not in merged.get("properties", {}):
-                    merged.setdefault("properties", {})[k] = v
-            input_schema = merged
+                    "headers",
+                    "branch",
+                }
+                for field, schema in provider_body.get("properties", {}).items():
+                    if (
+                        field.isascii()
+                        and field.isidentifier()
+                        and not keyword.iskeyword(field)
+                        and not field.startswith("_")
+                        and field not in reserved
+                        and isinstance(schema, dict)
+                    ):
+                        add_optional(field, Annotated[Any, WithJsonSchema(schema)])
+                        body_fields.add(field)
+            add_optional("body", body_annotation)
+            add_optional("form", dict)
+            add_optional("data", Any)
+        add_optional("headers", dict)
+        output_schema = _response_schema(view)
 
         _init_otel()
 
@@ -1577,7 +1446,7 @@ class FlaskMCP:
                 branch: Branch | None = None,
             ) -> Any:
                 t0 = time.monotonic()
-                path = _build_path(rule_str, path_kwargs) if arg_names else rule_str
+                path = _build_path(app, rule, m, path_kwargs) if arg_names else rule_str
                 qs = query or {}
 
                 if branch is not None and branch.state not in ("active", "rewound"):
@@ -1861,22 +1730,35 @@ class FlaskMCP:
 
         runner = _make_call(method, tool_name)
 
-        reserved_kw = set(arg_names) | {"query", "body", "form", "data", "headers"}
         view_query_names = [p.name for p in view_query_params]
 
         def _prepare_call(kwargs: dict[str, Any]) -> tuple[Any, ...]:
             path_kwargs = {k: kwargs[k] for k in arg_names if k in kwargs}
-            query = kwargs.get("query")
-            extra_query = {k: kwargs[k] for k in view_query_names if k in kwargs and kwargs[k] is not None}
+
+            def transport(name: str) -> Any:
+                return kwargs.get(name) if name not in arg_names else None
+
+            query = transport("query")
+            extra_query = {
+                k: kwargs[k] for k in view_query_names if kwargs.get(k) is not None
+            }
             if extra_query:
-                merged = dict(extra_query)
                 if isinstance(query, dict):
-                    merged.update(query)
-                query = merged
-            body = kwargs.get("body") if needs_body else None
-            form = kwargs.get("form") if needs_body else None
-            data = kwargs.get("data") if needs_body else None
-            headers = kwargs.get("headers")
+                    extra_query.update(query)
+                query = extra_query
+            body = transport("body") if needs_body else None
+            form = transport("form") if needs_body else None
+            data = transport("data") if needs_body else None
+            headers = transport("headers")
+            flat = {k: kwargs[k] for k in body_fields if kwargs.get(k) is not None}
+            if flat:
+                if body is not None or form is not None or data is not None:
+                    raise ValueError(
+                        "Pass provider fields or an explicit payload, not both"
+                    )
+                body = flat
+            if body is not None:
+                body = _JSON_BODY.dump_python(body, mode="json", by_alias=True)
             return path_kwargs, query, body, form, headers, data
 
         async def _tool(**kwargs: Any) -> Any:
@@ -1906,7 +1788,7 @@ class FlaskMCP:
             "rule": rule_str,
             "description": description,
             "parameters": {p.name: _annotation_name(p.annotation) for p in params},
-            "input_schema": input_schema,
+            "output_schema": output_schema,
             "schema_provider": provider_used,
         }
         if tool_name in self._contracts:
@@ -1949,6 +1831,8 @@ class FlaskMCP:
             items = []
         for name, tool in sorted(items, key=lambda x: x[0]):
             meta = dict(self._tool_meta.get(name, {}))
+            if meta.get("output_schema") is not None:
+                meta["output_schema"] = copy.deepcopy(meta["output_schema"])
             meta.setdefault("name", name)
             meta.setdefault("description", getattr(tool, "description", None))
             schema = getattr(tool, "parameters", None)
@@ -1960,7 +1844,7 @@ class FlaskMCP:
                 if isinstance(schema_fn, dict):
                     schema = schema_fn
             if isinstance(schema, dict) and meta.get("input_schema") is None:
-                meta["input_schema"] = schema
+                meta["input_schema"] = copy.deepcopy(schema)
             out.append(meta)
         return out
 
